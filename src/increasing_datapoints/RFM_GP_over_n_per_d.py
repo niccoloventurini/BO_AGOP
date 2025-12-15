@@ -10,7 +10,8 @@ test_n = 500
 T = 10  # number of RFM iterations
 T_gp = 1000  # number of GP training iterations
 norm_control = False
-dim_list = [2,3,4,5]
+# dim_list = [2,3,4,5]
+dim_list = [10]
 
 for dim in dim_list:
     print(f" ---- Now training on synthetic data with dim={dim} ---- ")
