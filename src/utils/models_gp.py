@@ -14,6 +14,11 @@ from tqdm import tqdm, trange
 from linear_operator.utils.errors import NotPSDError
 
 
+"""
+Funcitons of Daniel Gedon et al. “Uncertainty Estimation with Recursive Feature Machines”. en. In: June
+2024. url: https://openreview.net/forum?id=TBKLXswKnO  to test and compare with
+"""
+
 def project_to_spd(M, eps=None):
     """
     Project a symmetric matrix M to the nearest Symmetric Positive Definite (SPD) matrix.

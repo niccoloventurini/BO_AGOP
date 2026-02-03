@@ -4,4 +4,10 @@ src/utils/__pycache__/*
 src/__pycache__/*
 old
 src/RFM_behaviour/Data/*
+src/RFM_behaviour/Colab
 src/BO/Data
+src/latex_img
+src/first_generation_and_training
+src/increasing_datapoints
+src/Open_ML_Dataset
+src/comparison RF_GP

@@ -8,10 +8,76 @@ from matplotlib.ticker import MultipleLocator
 from matplotlib.colors import TwoSlopeNorm
 import matplotlib.transforms as mtransforms
 from utils import create_synth_joint, K_mah, kernel_alignment, kernel_alignment_centered, RFM, train_gp, kernel_alignment_yy, kernel_alignment_yy_centered 
-import numba
 from concurrent.futures import ProcessPoolExecutor
 
-# @numba.njit(nopython=True)
+"""
+Curse of Dimensionality Analysis Module
+========================================
+
+This module contains utility functions for analyzing the performance of different 
+metric-learning methods (RFM and GP-based) as a function of training set size and 
+dimensionality. It focuses on understanding how these methods scale with the "curse 
+of dimensionality."
+
+Main Functions
+--------------
+
+synthetic_over_n(list_n, test_n=750, T=10, T_gp=1000, norm_control=False, dim=100)
+    Runs synthetic experiments over different training sizes to compare RFM 
+    (Recursive Feature Machines), and ARD variants against GP (Gaussian 
+    Process) diagonal and full metric-learning approaches. Computes RMSE and 
+    kernel alignment metrics, saves visualizations and results.
+
+gen_over_n(list_n, desc, test_n=750, T=10, T_gp=1000, norm_control=False, dim=100)
+    Runs experiments on different target problems (cubic, fstar, randmat) over 
+    varying training set sizes. Compares RFM and GP methods, computes kernel 
+    alignment metrics with outputs, and saves diagnostic plots.
+
+Helper Functions
+----------------
+
+f_cubic(X)
+    Cubic test function: f(x) = 5*x1^3 + 2*x11^2 + 10*x21 
+    (adapts to available dimensions).
+
+fstar(X)
+    Indicator-based test function: f(x) = x1 * x10 * 1_{x50 > 0} 
+    (adapts to available dimensions).
+
+randmat(X)
+    Random matrix projection function: projects inputs through random coefficients 
+    (number of dimensions depends on input size).
+
+Metrics Computed
+----------------
+
+- RMSE: Root Mean Squared Error on held-out test set
+- Kernel Alignment: Similarity between learned and true kernel matrices
+- Centered Kernel Alignment: Alignment after centering both kernels
+- Kernel Alignment yy: Alignment weighted by target variable correlations
+- Centered Kernel Alignment yy: Centered variant with target weighting
+
+Output Structure
+----------------
+
+Results are saved to src/Fig/curse_of_dimensionality/d_{dim}/ in subdirectories:
+- synth_data/: Heatmaps of learned metric matrices M
+- RMSE/: RMSE comparison plots and .npy data arrays
+- alignment/: Kernel alignment metric plots and .npy data arrays
+- cubic/, fstar/, randmat/: Problem-specific metric visualizations
+
+Dependencies
+------------
+
+- numpy, torch, gpytorch: Numerical and deep learning libraries
+- matplotlib: Visualization
+- utils: Custom module with RFM, train_gp, kernel_alignment functions
+"""
+
+
+
+
+
 def synthetic_over_n(list_n, test_n=750, T=10, T_gp=1000, norm_control=False, dim=100):
     """
     Run synthetic experiments over different training sizes (list_n) to compare
@@ -210,6 +276,7 @@ def synthetic_over_n(list_n, test_n=750, T=10, T_gp=1000, norm_control=False, di
             T=T_gp, X_train=torch.tensor(X_train_align, dtype=torch.float64), y_train=torch.tensor(y_train_align, dtype=torch.float64), X_test=None, y_test=None, full_metric=False,K_true=None
         )
 
+        # make predictions
         model_gp_rot_full.eval(); likelihood_rot_full.eval(); model_gp_align_full.eval(); likelihood_align_full.eval(); model_gp_rot.eval(); likelihood_rot.eval(); model_gp_align.eval(); likelihood_align.eval()
         with torch.no_grad(), gpytorch.settings.fast_pred_var(), torch.inference_mode():
             y_pred_rot_full = likelihood_rot_full(model_gp_rot_full(torch.tensor(X_test_rot, dtype=torch.float64)))
@@ -217,12 +284,13 @@ def synthetic_over_n(list_n, test_n=750, T=10, T_gp=1000, norm_control=False, di
             y_pred_rot = likelihood_rot(model_gp_rot(torch.tensor(X_test_rot, dtype=torch.float64)))
             y_pred_align = likelihood_align(model_gp_align(torch.tensor(X_test_align, dtype=torch.float64)))
 
+        # compute RMSE
         list_rmse_gp_rot_full.append(torch.sqrt(torch.mean((y_pred_rot_full.mean - torch.tensor(y_test_rot.flatten(), dtype=torch.float64))**2)).item())
         list_rmse_gp_align_full.append(torch.sqrt(torch.mean((y_pred_align_full.mean - torch.tensor(y_test_align.flatten(), dtype=torch.float64))**2)).item())
         list_rmse_gp_rot.append(torch.sqrt(torch.mean((y_pred_rot.mean - torch.tensor(y_test_rot.flatten(), dtype=torch.float64))**2)).item())
         list_rmse_gp_align.append(torch.sqrt(torch.mean((y_pred_align.mean - torch.tensor(y_test_align.flatten(), dtype=torch.float64))**2)).item())
 
-
+        # compute alignments
         list_align_centered_gp_rot_full.append(kernel_alignment_centered(K1=K_true_rot, K2=K_mah(X1=X_train_rot_full, X2=X_train_rot_full, M=M_gp_rot_full, gamma=gamma_gp_rot_full, var=1.0)))
         list_align_centered_gp_align_full.append(kernel_alignment_centered(K1=K_true_align, K2=K_mah(X1=X_train_align_full, X2=X_train_align_full, M=M_gp_align_full, gamma=gamma_gp_align_full, var=1.0)))
         list_align_centered_gp_rot.append(kernel_alignment_centered(K1=K_true_rot, K2=K_mah(X1=X_train_rot_full, X2=X_train_rot_full, M=M_gp_rot, gamma=gamma_gp_rot, var=1.0)))
@@ -546,8 +614,6 @@ def randmat(X):
         true_K = np.random.randn(20, 1)
         return (X[:, :20] @ true_K).reshape(-1, 1)
 
-
-# @numba.njit(parallel=True, fastmath=True)
 def gen_over_n(list_n, desc, test_n=750, T=10, T_gp=1000, norm_control=False, dim=100):
     """
     Run experiments over different training sizes and save diagnostics.

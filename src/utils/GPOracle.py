@@ -22,7 +22,90 @@ def project_to_spd(M, eps=None):
 
 
 class GPOracle:
-    def __init__(self, X_prior, y_prior, g_oracle,d, gamma=1.0, var=1.0, M=None,rotate=True, x_low=-1.0, x_up=1.0,dtype=torch.double, kernel='MahalanobisLaplace', device='cpu', force_zeros=None, isotropic=False):
+    """
+    GPOracle - Synthetic Gaussian Process oracle for generating ground-truth function samples.
+
+    Generates deterministic GP samples using a fixed random seed (g_oracle) with a specified
+    metric matrix M and kernel type. Used for benchmarking and testing metric learning algorithms
+    by providing a ground-truth GP with known parameters.
+
+    The oracle maintains a growing set of prior points (X_prior, y_prior) and can generate
+    new function values at requested locations using exact GP posterior conditioning.
+
+    Supported kernel types:
+    - 'MahalanobisLaplace': k(x,x') = var * exp(-gamma * sqrt((x-x')^T M (x-x')))
+    - 'LaplaceSquared': k(x,x') = var * exp(-gamma * (x-x')^T M (x-x'))
+    - 'Matern': Matérn kernel (ν=1.5) with metric M
+
+    Parameters
+    ----------
+    X_prior : torch.Tensor or None
+        Initial prior points, shape (n_prior, d). If None, generates one random point.
+    y_prior : torch.Tensor or None
+        Function values at X_prior, shape (n_prior, 1). If None, samples from GP prior.
+    g_oracle : torch.Generator
+        Random generator with fixed seed for deterministic sampling.
+    d : int
+        Input dimensionality.
+    gamma : float, default=1.0
+        Kernel scale parameter.
+    var : float, default=1.0
+        Signal variance (kernel amplitude).
+    M : torch.Tensor or None, default=None
+        Metric matrix, shape (d, d). If None, generates random metric via _generate_M().
+    rotate : bool, default=True
+        If True and M is None, uses rotated (non-diagonal) metric; otherwise diagonal.
+    x_low : float, default=-1.0
+        Lower bound for input domain.
+    x_up : float, default=1.0
+        Upper bound for input domain.
+    dtype : torch.dtype, default=torch.double
+        Data type for computations (float64 for numerical stability).
+    kernel : str, default='MahalanobisLaplace'
+        Kernel type: 'MahalanobisLaplace', 'LaplaceSquared', or 'Matern'.
+    device : str, default='cpu'
+        Device for computations ('cpu' or 'cuda').
+    force_zeros : list[int] or None, default=None
+        Indices of M rows/columns to zero out (for testing irrelevant dimensions).
+    isotropic : bool, default=False
+        If True, uses isotropic metric (same lengthscale in all directions).
+    low_rank : list[int] or None, default=None
+        Indices with very large lengthscales (1e4) to simulate low-rank structure.
+
+    Attributes
+    ----------
+    X_prior : torch.Tensor
+        Current set of prior/observed points, shape (n, d).
+    y_prior : torch.Tensor
+        Function values at X_prior, shape (n, 1).
+    M : torch.Tensor
+        Metric matrix, shape (d, d).
+
+    Methods
+    -------
+    add_point(x_new)
+        Sample function values at new points using GP posterior conditioning.
+    get_regret(n_grid=10000, max=True, true_idx=None)
+        Compute best function value on a random grid (for regret calculation).
+
+    Notes
+    -----
+    - Uses deterministic sampling via g_oracle for reproducibility.
+    - Automatically adds jitter (1e-4 to 1e-6) for numerical stability.
+    - Projects covariance matrices to SPD if needed.
+    - For M generation: samples log-lengthscales uniformly in log-space [log(0.2), log(2.0)].
+    - force_zeros sets M[idx,:] = M[:,idx] = 0 then projects to SPD.
+    - low_rank sets lengthscales to 1e4 (effectively zero variance) for specified dimensions.
+
+    Examples
+    --------
+    >>> g = torch.Generator().manual_seed(42)
+    >>> oracle = GPOracle(None, None, g, d=5, gamma=1.0, var=1.0)
+    >>> x_new = torch.randn(10, 5)
+    >>> y_new = oracle.add_point(x_new)  # Sample at new locations
+    >>> best_y = oracle.get_regret(n_grid=5000)  # Get best value on grid
+    """
+    def __init__(self, X_prior, y_prior, g_oracle,d, gamma=1.0, var=1.0, M=None,rotate=True, x_low=-1.0, x_up=1.0,dtype=torch.double, kernel='MahalanobisLaplace', device='cpu', force_zeros=None, isotropic=False,low_rank=None):
         self.X_prior = X_prior
         self.y_prior = y_prior
         self.d = d
@@ -36,20 +119,53 @@ class GPOracle:
         self.x_u=x_up; self.x_l=x_low
         self.force_zeros = force_zeros  # Initialize force_zeros as None
         self.isotropic = isotropic
+        self.low_rank = low_rank
         if self.M is None:
             self.M = self._generate_M(rotate=rotate)
         if X_prior is None or y_prior is None:
             self._initialize_prior()
 
     def _generate_M(self, rotate=True):
+        """
+        Generates a random metric matrix M based on lengthscales sampled uniformly
+        in log-space between 0.2 and 2.0. If 'rotate' is True, applies a random rotation
+        to create a full metric; otherwise, uses a diagonal metric. Can enforce isotropy,
+        force zeros in specified dimensions, or simulate low-rank structure.
+
+        1. Samples log-lengthscales uniformly in [log(0.2), log(2.0)].
+        2. If 'isotropic' is True, sets all lengthscales to their mean.
+        3. If 'low_rank' is provided, sets lengthscales at those indices to 1e4.
+        4. Constructs M = A^T diag(1/ls^2) A where A is a random orthogonal matrix if 'rotate' is True.
+        5. If 'force_zeros' is provided, zeros out specified rows/columns of M and projects to SPD. 
+        --------------------------------------------------------------------------------
+
+        Parameters
+        ----------
+        rotate : bool
+            If True, applies a random rotation to create a full metric; otherwise diagonal.
+        Returns
+        -------
+        M : torch.Tensor
+            Generated metric matrix of shape (d, d).    
+        """
         log_lengthscales = (torch.rand(self.d, generator=self.g_oracle, dtype=self.dtype, device=self.device) * (torch.log(torch.tensor(2.0, device=self.device)) - torch.log(torch.tensor(0.2, device=self.device)))) + torch.log(torch.tensor(0.2, device=self.device))
         ls = torch.exp(log_lengthscales)
+        if self.low_rank is not None:
+            print("************ lowering the rank ************")
+            # if it is not a list, raise error
+            if not isinstance(self.low_rank, list):
+                raise ValueError("low_rank must be a list of indices.")
+            # set the indices in low_rank to zero in ls
+            for idx in self.low_rank:
+                ls[idx] = 1e4  # very large lengthscale to simulate zero variance along that dimension
+
         if self.isotropic:
             ls = torch.ones(self.d, dtype=self.dtype, device=self.device) * ls.mean()
         A, _ = torch.qr(torch.randn(self.d, self.d, generator=self.g_oracle, dtype=self.dtype, device=self.device)) if rotate else torch.eye(self.d, dtype=self.dtype, device=self.device)
         M = A.T @ torch.diag(1/ls**2) @ A
 
         if self.force_zeros is not None:
+            print("---------- forcing zeros ----------")
             # if it is not a list, raise error
             if not isinstance(self.force_zeros, list):
                 raise ValueError("force_zeros must be a list of indices.")
@@ -62,9 +178,39 @@ class GPOracle:
         return M
 
     def _initialize_prior(self):
+        """
+        Initialize the oracle with a single random prior point and its sampled function value.
+        
+        Generates one random point uniformly in [x_low, x_up]^d, computes its prior covariance
+        using the specified kernel and metric M, then samples a function value from the GP prior
+        using Cholesky decomposition: y = L @ z where z ~ N(0, I).
+        
+        This method is automatically called during __init__ if X_prior or y_prior is None.
+        
+        Returns
+        -------
+        tuple : (x_pr, y_pr)
+            x_pr : torch.Tensor
+                Initial prior point, shape (1, d).
+            y_pr : torch.Tensor
+                Sampled function value at x_pr, shape (1, 1).
+        
+        Side Effects
+        ------------
+        Sets self.X_prior and self.y_prior to the generated point and value.
+        
+        Notes
+        -----
+        - Samples x uniformly in [x_low, x_up]^d using g_oracle for determinism.
+        - Adds jitter (1e-10) to prior covariance for numerical stability.
+        - Uses _cholesky_psd() for robust Cholesky decomposition.
+        - The sampled value is drawn from N(0, K(x_pr, x_pr)) where K is the specified kernel.
+        """
         x_pr = (torch.rand(1, self.d, generator=self.g_oracle, dtype=self.dtype, device=self.device) * (self.x_u - self.x_l)) + self.x_l
         if self.kernel == 'MahalanobisLaplace':
-            Kpr = K_mah(x_pr, x_pr, M=self.M, gamma=self.gamma, var=self.var, numpy_out=False).to(dtype=self.dtype, device=self.device)
+            Kpr = K_mah(x_pr, x_pr, M=self.M, gamma=self.gamma, var=self.var, numpy_out=False, squared=False).to(dtype=self.dtype, device=self.device)
+        elif self.kernel == 'LaplaceSquared':
+            Kpr = K_mah(x_pr, x_pr, M=self.M, gamma=self.gamma, var=self.var, numpy_out=False, squared=True).to(dtype=self.dtype, device=self.device)
         elif self.kernel == 'Matern':
             Kpr = K_matern(x_pr, x_pr, M_=self.M, nu=1.5, var_=self.var, gamma_=self.gamma, numpy_out=False).to(dtype=self.dtype, device=self.device)
         else:
@@ -80,11 +226,38 @@ class GPOracle:
         return x_pr, y_pr
     
     def add_point(self, x_new):
+        """
+        Sample function values at new points using GP posterior conditioning.
+        
+        Computes GP posterior mean and covariance given current observations (X_prior, y_prior),
+        then samples y_new using g_oracle. Appends (x_new, y_new) to the oracle's dataset.
+        
+        Parameters
+        ----------
+        x_new : torch.Tensor
+            New query points, shape (n_new, d).
+        
+        Returns
+        -------
+        y_new : torch.Tensor
+            Sampled function values, shape (n_new, 1).
+        
+        Notes
+        -----
+        - Updates self.X_prior and self.y_prior with new points/values.
+        - Adds jitter (1e-4 for solves, 1e-6 for Cholesky) for numerical stability.
+        - Projects posterior covariance to SPD if eigenvalues < -1e-4.
+        - Uses g_oracle for deterministic sampling (reproducible across runs).
+        """
         x_new = x_new.to(device=self.device, dtype=self.dtype)
         if self.kernel == 'MahalanobisLaplace':
-            K_pr = K_mah(self.X_prior, self.X_prior, M=self.M, gamma=self.gamma, var=self.var, numpy_out=False).to(dtype=self.dtype, device=self.device)
-            K_po = K_mah(x_new, x_new, M=self.M, gamma=self.gamma, var=self.var, numpy_out=False).to(dtype=self.dtype, device=self.device)
-            K_popr = K_mah(x_new, self.X_prior, M=self.M, gamma=self.gamma, var=self.var, numpy_out=False).to(dtype=self.dtype, device=self.device)
+            K_pr = K_mah(self.X_prior, self.X_prior, M=self.M, gamma=self.gamma, var=self.var, numpy_out=False, squared=False).to(dtype=self.dtype, device=self.device)
+            K_po = K_mah(x_new, x_new, M=self.M, gamma=self.gamma, var=self.var, numpy_out=False, squared=False).to(dtype=self.dtype, device=self.device)
+            K_popr = K_mah(x_new, self.X_prior, M=self.M, gamma=self.gamma, var=self.var, numpy_out=False, squared=False).to(dtype=self.dtype, device=self.device)
+        elif self.kernel == 'LaplaceSquared':
+            K_pr = K_mah(self.X_prior, self.X_prior, M=self.M, gamma=self.gamma, var=self.var, numpy_out=False, squared=True).to(dtype=self.dtype, device=self.device)
+            K_po = K_mah(x_new, x_new, M=self.M, gamma=self.gamma, var=self.var, numpy_out=False, squared=True).to(dtype=self.dtype, device=self.device)
+            K_popr = K_mah(x_new, self.X_prior, M=self.M, gamma=self.gamma, var=self.var, numpy_out=False, squared=True).to(dtype=self.dtype, device=self.device)
         elif self.kernel == 'Matern':   
             K_pr = K_matern(self.X_prior, self.X_prior, M_=self.M, nu=1.5, var_=self.var, gamma_=self.gamma, numpy_out=False).to(dtype=self.dtype, device=self.device)
             K_po = K_matern(x_new, x_new, M_=self.M, nu=1.5, var_=self.var, gamma_=self.gamma, numpy_out=False).to(dtype=self.dtype, device=self.device)
@@ -123,6 +296,34 @@ class GPOracle:
         raise RuntimeError("K is not positive definite even after adding jitter.")
     
     def get_regret(self, n_grid=10000, max=True, true_idx=None):
+        """
+        Compute the best function value on a random grid for regret calculation.
+        
+        Samples function values on n_grid random points using GP posterior conditioning,
+        then returns the maximum (or minimum) value found across the grid and observed points.
+        
+        Parameters
+        ----------
+        n_grid : int, default=10000
+            Number of random grid points to sample.
+        max : bool, default=True
+            If True, returns maximum value; if False, returns minimum.
+        true_idx : list[int] or None, default=None
+            If provided, only varies these dimensions; others set to ~0 (1e-6).
+        
+        Returns
+        -------
+        best_y : torch.Tensor
+            Best function value found (scalar).
+        
+        Notes
+        -----
+        - Samples grid points uniformly in [x_low, x_up]^d using g_oracle.
+        - Includes all observed points (y_prior) in the comparison.
+        - Uses float64 for covariance computation (numerical stability).
+        - Projects to SPD if covariance eigenvalues < -1e-4.
+        - Useful for computing simple regret in optimization benchmarks.
+        """
         # if true_idx is provided, only vary those dimensions, others set to zero
         if true_idx is not None:
             x_grid = torch.zeros(n_grid, self.d, dtype=self.dtype, device=self.device) + 1e-6
@@ -131,9 +332,13 @@ class GPOracle:
             x_grid = torch.rand(n_grid, self.d, generator=self.g_oracle, dtype=self.dtype, device=self.device) * (self.x_u - self.x_l) + self.x_l
             
         if self.kernel == 'MahalanobisLaplace':
-            K_grid = K_mah(x_grid, x_grid, M=self.M, gamma=self.gamma, var=self.var, numpy_out=False).to(dtype=self.dtype, device=self.device)
-            K_prior = K_mah(self.X_prior, self.X_prior, M=self.M, gamma=self.gamma, var=self.var, numpy_out=False).to(dtype=self.dtype, device=self.device)
-            K_grid_prior = K_mah(x_grid, self.X_prior, M=self.M, gamma=self.gamma, var=self.var, numpy_out=False).to(dtype=self.dtype, device=self.device)
+            K_grid = K_mah(x_grid, x_grid, M=self.M, gamma=self.gamma, var=self.var, numpy_out=False, squared=False).to(dtype=self.dtype, device=self.device)
+            K_prior = K_mah(self.X_prior, self.X_prior, M=self.M, gamma=self.gamma, var=self.var, numpy_out=False, squared=False).to(dtype=self.dtype, device=self.device)
+            K_grid_prior = K_mah(x_grid, self.X_prior, M=self.M, gamma=self.gamma, var=self.var, numpy_out=False, squared=False).to(dtype=self.dtype, device=self.device)
+        elif self.kernel == 'LaplaceSquared':
+            K_grid = K_mah(x_grid, x_grid, M=self.M, gamma=self.gamma, var=self.var, numpy_out=False, squared=True).to(dtype=self.dtype, device=self.device)
+            K_prior = K_mah(self.X_prior, self.X_prior, M=self.M, gamma=self.gamma, var=self.var, numpy_out=False, squared=True).to(dtype=self.dtype, device=self.device)
+            K_grid_prior = K_mah(x_grid, self.X_prior, M=self.M, gamma=self.gamma, var=self.var, numpy_out=False, squared=True).to(dtype=self.dtype, device=self.device)
         elif self.kernel == 'Matern':   
             K_grid = K_matern(x_grid, x_grid, M_=self.M, nu=1.5, var_=self.var, gamma_=self.gamma, numpy_out=False).to(dtype=self.dtype, device=self.device)
             K_prior = K_matern(self.X_prior, self.X_prior, M_=self.M, nu=1.5, var_=self.var, gamma_=self.gamma, numpy_out=False).to(dtype=self.dtype, device=self.device)

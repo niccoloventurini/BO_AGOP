@@ -14,6 +14,11 @@ from .models_gp import GPARDModel, GPLaplaceMahalanobisModel, GPMahalanobisARDFu
 # from recursive_feature_machine import LaplaceRFM
 from sklearn.preprocessing import StandardScaler
 
+"""
+Funcitons of Daniel Gedon et al. “Uncertainty Estimation with Recursive Feature Machines”. en. In: June
+2024. url: https://openreview.net/forum?id=TBKLXswKnO  to test and compare with
+"""
+
 class Preprocessing:
     def __init__(
             self,

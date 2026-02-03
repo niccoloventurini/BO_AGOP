@@ -8,7 +8,7 @@ from .k_matern import K_matern
 from .synt_data import K_mah
 from .kernel_alignment import kernel_alignment_yy_centered, kernel_alignment
 
-def gradient_wrt_X_kern(X, alpha, M_, gamma=1.0, eps=1e-12, K_train=None, norm_control=False, kernel_type='MahalanobisLaplace',ytr=None):
+def gradient_wrt_X_kern(X, alpha, M_, gamma=1.0, eps=1e-12, K_train=None, norm_control=False, kernel_type='MahalanobisLaplace',ytr=None, nu=1.5):
     """
     Compute d/dX of f(X) = sum_i alpha[i] * K_M(X[i], X[j]) for all j (Mahalanobis kernel).
     Returns an array G of shape (n, d) with the gradient for each X[j].
@@ -25,26 +25,58 @@ def gradient_wrt_X_kern(X, alpha, M_, gamma=1.0, eps=1e-12, K_train=None, norm_c
     if K_train is None:
         z = X.copy()
         if kernel_type == 'MahalanobisLaplace':
-            K_train = K_mah(X1=X, X2=z, M=M_, gamma=gamma, var=1.0)
+            K_train = K_mah(X1=X, X2=z, M=M_, gamma=gamma, var=1.0, squared=False)
+        elif kernel_type == 'LaplaceSquared':
+            K_train = K_mah(X1=X, X2=z, M=M_, gamma=gamma, var=1.0, squared=True)
         elif kernel_type == 'Matern':
-            K_train = K_matern(X1=X, X2=z, M_=M_, gamma_=gamma, var_=1.0, numpy_out=True)
+            K_train = K_matern(X1=X, X2=z, M_=M_, gamma_=gamma, var_=1.0, numpy_out=True,nu=nu)
 
 
     # eps = 1e-6
     # r_tilde = np.sqrt(r * r + eps * eps)  # add small value to zero distances to avoid division by zero 
     # r = cdist(X, X, metric='mahalanobis', VI=M_)
-    with np.errstate(divide='ignore'):
-        K_grad = K_train / r  # shape (n,n), elementwise division
-    K_grad[K_grad == float("inf")] = 0.0 # replace inf with 0
-    K_grad[K_grad == float("-inf")] = 0.0 # replace -inf with 0
-    # np.fill_diagonal(K_grad, 0.0)
+    if kernel_type == 'MahalanobisLaplace':
+        with np.errstate(divide='ignore'): # ignore division by zero warnings
+            K_grad = K_train / r  # shape (n,n), elementwise division
+        K_grad[K_grad == float("inf")] = 0.0 # replace inf with 0
+        K_grad[K_grad == float("-inf")] = 0.0 # replace -inf with 0
+        # np.fill_diagonal(K_grad, 0.0)
+    elif kernel_type == 'LaplaceSquared':
+        K_grad = K_train  # if the kernel is the squared Laplace, don't divide by r
+    elif kernel_type == 'Matern':
+        # --- Correct K_grad for Matern: K_grad = (1/r) * d k(r)/dr ---
+        # We assume the mapping used in your K_matern:
+        # ell = sqrt(2*nu) / gamma  ==> for nu=1.5: k(r)=var*(1+gamma*r)*exp(-gamma*r)
+        #                           ==> for nu=2.5: k(r)=var*(1+gamma*r+(gamma*r)^2/3)*exp(-gamma*r)
+        t = gamma * r
+        exp_term = np.exp(-t)
+
+        # IMPORTANT: var_ (outputscale) must match the one used in K_matern
+        # If you always use var_=1.0 in K_matern, keep var_=1.0 here as well.
+        var_ = 1.0  # <-- set this to the same var_ used in K_matern if different
+
+        nu = 1.5  # <-- set to 2.5 if you use Matern 5/2
+        if nu == 1.5:
+            # (1/r) dk/dr = -var * gamma^2 * exp(-gamma r)
+            K_grad = -(var_ * (gamma ** 2)) * exp_term
+        elif nu == 2.5:
+            # (1/r) dk/dr = -var * (gamma^2/3) * (1 + gamma r) * exp(-gamma r)
+            K_grad = -(var_ * (gamma ** 2) / 3.0) * (1.0 + t) * exp_term
+        else:
+            raise ValueError("Only nu=1.5 or nu=2.5 supported for analytic Matern gradient.")
+
+        # Set diagonal / zero-distance entries to 0 (gradient is 0 there)
+        K_grad = np.where(r < 1e-12, 0.0, K_grad)
 
     XM = X @ M_  # shape (n,d)
 
     aKX = (alpha[None, :, None] * K_grad[:, :, None] * XM[None, :, :]).sum(axis=1) # shape (n,n,d)
     coeff = (alpha[None, :] * K_grad).sum(axis=1)  # shape (n,)
     aKz = coeff[:, None] * XM  # shape (n,d)
-    G = (aKX - aKz) * (-gamma)  # shape (n,d)
+    if kernel_type == 'MahalanobisLaplace':
+        G = (aKX - aKz) * (-gamma)  # shape (n,d)
+    elif kernel_type == 'Matern' or kernel_type == 'LaplaceSquared':
+        G = (aKX - aKz)  # shape (n,d)
 
     if norm_control:
         G = rsvd_norm_control(G, keep_p=0.5)
@@ -66,73 +98,60 @@ class RFM:
     """
     Recursive Feature Machine (RFM)
 
-    Learns a Mahalanobis metric M and Gaussian Process weights alpha to model
-    regression targets y from inputs X. The algorithm alternates between
-    solving for GP weights (alpha) given a kernel parameterized by M, and
-    updating M via a gradient step that aims to improve predictive performance
-    and (optionally) kernel alignment with a supplied reference kernel.
-    Optionally refines the learned metric with a GP-ARD routine.
+    Learns a Mahalanobis metric M and GP weights alpha by alternating between solving
+    for alpha given kernel K(M) and updating M via gradient steps. Optionally refines
+    M with GP-ARD.
 
     Args:
-        X_train (ndarray): Training inputs, shape (n, d).
-        y_train (ndarray): Training targets, shape (n,) or (n, m).
-        T (int, optional): Number of RFM iterations (default: 10).
-        norm_control (bool, optional): If True, apply normalization control in
-            the metric update routine.
-        gamma (float, optional): Kernel bandwidth/lengthscale parameter. May be
-            updated if ARD refinement is enabled.
-        lam (float, optional): Ridge regularization added to kernel matrix
-            before solving linear systems.
-        eps (float, optional): Small constant used for numerical stability and
-            SPD projection.
-        K_true (ndarray, optional): Reference/full kernel matrix used to
-            compute kernel alignment at each iteration.
-        baseline (bool, optional): If True, skip metric learning and keep M = I.
-        ARD (bool or tuple, optional): If True (or first element True when a
-            tuple), perform automatic relevance determination (GP-ARD) after
-            RFM iterations to refine M and gamma.
-        X_full (ndarray, optional): Full input set corresponding to K_true for
-            alignment computations.
+        X_train (ndarray): Training inputs (n, d).
+        y_train (ndarray): Training targets (n,) or (n, m).
+        T (int): Number of RFM iterations (default: 10).
+        norm_control (bool): Apply normalization control in metric updates (default: False).
+        gamma (float): Kernel bandwidth/lengthscale (default: 1.0, updated if ARD=True).
+        lam (float): Ridge regularization for kernel solves (default: 1e-3).
+        eps (float): Numerical stability constant for SPD projection (default: 1e-12).
+        K_true (ndarray, optional): Reference kernel for alignment computation.
+        baseline (bool): If True, skip learning and use M=I (default: False).
+        ARD (bool or tuple): If True, refine M via GP-ARD after iterations (default: False).
+        X_full (ndarray, optional): Full inputs corresponding to K_true.
+        alignf (bool, optional): Compute alignment-based kernel weighting (default: None).
+        y_train_full (ndarray, optional): Full targets for alignf computation.
+        each_iter (bool): Apply ARD at each iteration if True (default: True).
+        M_true (ndarray, optional): Ground-truth metric for eigenvector alignment.
+        kernel_type (str): 'MahalanobisLaplace', 'LaplaceSquared', or 'Matern' (default: 'MahalanobisLaplace').
+        isotropic (bool): Use isotropic metric if True (default: False).
 
     Attributes:
-        M_rfm (ndarray): Learned d x d symmetric positive-definite Mahalanobis
-            metric (trace-normalized so tr(M) = d).
-        alpha (ndarray): Posterior GP weights used for prediction, shape (n,).
-        list_align (list): Kernel alignment values per iteration (empty if K_true is None).
-        list_rmse (list): RMSE values per iteration (initial RMSE included).
-        ls (float): Initial/placeholder lengthscale used for ARD initialization
-            (only relevant when ARD=True).
+        M_rfm (ndarray): Learned SPD metric (d, d), trace-normalized: tr(M)=d.
+        alpha (ndarray): GP weights for prediction (n,).
+        K_rfm (ndarray): Final kernel matrix (n, n).
+        list_align (list): Kernel alignment values per iteration.
+        list_align_yy (list): Alignment with target kernel yy^T per iteration.
+        list_rmse (list): Training RMSE per iteration (includes initial).
+        rmse_rfm_test (float): Final test RMSE if X_val provided.
+        list_angles (list): Average eigenvector alignment with M_true per iteration.
+        list_angles_weighted (list): Weighted eigenvector alignment per iteration.
+        output_scale (float): Learned kernel output scale.
 
     Methods:
-        fit(X_val=None, y_val=None):
-            Train the RFM model and return (M_rfm, alpha, list_align, list_rmse, gamma).
+        fit(X_val=None, y_val=None, trace_norm=True):
+            Train RFM. Returns (M_rfm, alpha, list_align, list_rmse, gamma, K_rfm,
+            list_align_yy, rmse_rfm_test, list_angles, list_angles_weighted).
         predict(X_t):
-            Predict targets for new inputs X_t using the learned metric and alpha.
-            Returns array of shape (n_test, m).
+            Predict on new inputs X_t using learned metric. Returns (n_test, m).
         rmse(X_, y_):
-            Compute root-mean-square error on given dataset (X_, y_).
+            Compute RMSE on dataset (X_, y_).
 
     Notes:
-        - The metric M is enforced to be symmetric positive-definite (SPD) and
-          is trace-normalized for identifiability.
-        - Linear solves use Cholesky factorization with jitter and ridge
-          (lam) to improve numerical stability.
-        - When ARD is enabled, the code fits a small GP with a diagonal (ARD)
-          Mahalanobis kernel to produce a refined full-metric M and possibly
-          update the effective kernel parameter gamma.
+        - M enforced SPD via eigendecomposition clipping and trace-normalized for identifiability.
+        - Cholesky solves with jitter (lam + 1e-4*I) for stability.
+        - ARD fits diagonal Mahalanobis kernel to refine M and gamma.
     """
     
     def __init__(
             self, X_train, y_train, T=10, norm_control=False, gamma=1.0, lam=1e-3, eps=1e-12, K_true=None, baseline=False, ARD=False, X_full=None, alignf=None, y_train_full=None, each_iter=True, M_true=None, kernel_type='MahalanobisLaplace', isotropic=False
             ):
-        """
-        Recursive Feature Machine (RFM) class to learn the metric M and predict y.
-        X_train: Input training data of shape (n, d)
-        y_train: Input training labels of shape (n, m)
-        T: Number of iterations
-        norm_control: Whether to use normalization
-        gamma: Kernel parameter
-        """
+        
         self.X_train = X_train
         self.y_train = y_train
         self.T = T
@@ -162,10 +181,23 @@ class RFM:
         self.list_angles = []
         self.list_angles_weighted = []
         self.kernel_type = kernel_type
+        if self.kernel_type not in ['MahalanobisLaplace', 'Matern', 'LaplaceSquared']:
+            raise ValueError("kernel_type must be 'MahalanobisLaplace', 'Matern', or 'LaplaceSquared'")
         self.output_scale = 1.0
 
     def fit(self, X_val=None, y_val=None, trace_norm=True):
-        """Train the RFM model."""
+        """
+        Train RFM model.
+    
+        Args:
+            X_val (ndarray, optional): Validation inputs (m, d).
+            y_val (ndarray, optional): Validation targets (m,).
+            trace_norm (bool): Normalize tr(M)=d if True (default: True).
+        
+        Returns:
+            tuple: (M_rfm, alpha, list_align, list_rmse, gamma, K_rfm, 
+                    list_align_yy, rmse_rfm_test, list_angles, list_angles_weighted).
+        """
 
         self.M_rfm, self.alpha, self.list_align, self.list_rmse, self.gamma, self.K_rfm, self.list_align_yy, self.rmse_rfm_test, self.list_angles, self.list_angles_weighted, self.output_scale = train_rfm(
             T=self.T,
@@ -193,10 +225,19 @@ class RFM:
 
 
     def predict(self, X_t):
-        """Predict y for new input data X_t using the learned RFM model."""
-        # return self.alpha @ K_mah(X1=X_t, X2=self.X_train, M=self.M_rfm, gamma=self.gamma, var=1.0).T
+        """
+        Predict targets for new inputs using learned RFM metric.
+    
+        Args:
+            X_t (ndarray): Test inputs (n_test, d).
+        
+        Returns:
+            ndarray: Predicted targets (n_test,) or (n_test, m).
+        """
         if self.kernel_type == 'MahalanobisLaplace':
-            K_rfm = K_mah(X1=X_t, X2=self.X_train, M=self.M_rfm, gamma=self.gamma, var=1.0)
+            K_rfm = K_mah(X1=X_t, X2=self.X_train, M=self.M_rfm, gamma=self.gamma, var=1.0, squared=False)
+        elif self.kernel_type == 'LaplaceSquared':
+            K_rfm = K_mah(X1=X_t, X2=self.X_train, M=self.M_rfm, gamma=self.gamma, var=1.0, squared=True)
         elif self.kernel_type == 'Matern':
             K_rfm = K_matern(X1=X_t, X2=self.X_train, M_=self.M_rfm, gamma_=self.gamma, var_=1.0, numpy_out=True)
         y_rfm = K_rfm @ self.alpha
@@ -208,17 +249,22 @@ class RFM:
         assert not np.isnan(y_rfm).any(), "y_rfm has NaN values"
         return y_rfm
 
-    # K_rfm = K_mah(X1=X_train, X2=X_train, M=M_rfm, gamma=gamma, var=1.0)
-    # y_rfm = K_rfm @ alpha
-    # rmse_rfm = np.sqrt(np.mean((y_train - y_rfm)**2))
-
     def rmse(self, X_, y_):
+        """
+        Compute RMSE on dataset (X_, y_).
+        """
         y_pred = self.predict(X_)
         return np.sqrt(np.mean((y_ - y_pred)**2))
 
 def project_to_spd(M, eps=None):
     """
     Project a symmetric matrix M to the nearest Symmetric Positive Definite (SPD) matrix.
+    
+    Args:
+        M (ndarray): Input symmetric matrix (d, d).
+        eps (float, optional): Minimum eigenvalue threshold for SPD projection. If None, defaults to 1e-6 * max(eigenvalue_max, 1.0).
+    returns:
+        ndarray: Projected SPD matrix (d, d).
     """
     # eigendecomp and clip eigenvalues
     # set it to double for numerical stability, then if needed convert back to original dtype
@@ -235,32 +281,47 @@ def project_to_spd(M, eps=None):
 
 def train_rfm(T, X_train, y_train, K_true=None, gamma=1.0, eps=1e-12, lam=1e-3,
               X_val=None, y_val=None, norm_control=False, baseline=False, ARD=False, X_full=None, alignf=False, X_train_full=None ,y_train_full=None, each_iter=True, M_true=None, kernel_type='MahalanobisLaplace', trace_norm=True, isotropic=False):
-    """Train Recursive Feature Machine (RFM) metric and GP weights.
+    """Train RFM metric and GP weights.
 
-    Learns a symmetric positive-definite Mahalanobis metric M and GP weights alpha
-    by iteratively updating M (unless baseline=True). Optionally computes kernel
-    alignment against K_true and can refine M with a GP-ARD routine.
+    Learns SPD Mahalanobis metric M and GP weights alpha by iteratively updating M
+    via gradient steps (unless baseline=True). Optionally refines M with GP-ARD.
 
     Args:
-        T (int): number of RFM iterations.
-        X_train (ndarray): (n, d) training inputs.
-        y_train (ndarray): (n,) or (n,1) training targets.
-        K_true (ndarray, optional): reference kernel for alignment.
-        gamma (float): kernel lengthscale/bandwidth (may be updated by ARD).
-        eps (float): small constant for stability/projection.
-        lam (float): ridge regularization for kernel solves.
-        X_val, y_val (ndarray, optional): validation set for optional RMSE checks.
-        norm_control (bool): passed to gradient update routine.
-        baseline (bool): if True, skip metric learning and return M=I alpha.
-        ARD (bool or tuple): if True, refine M via train_gp_ARD.
-        X_full (ndarray, optional): full input set corresponding to K_true.
+        T (int): Number of RFM iterations.
+        X_train (ndarray): Training inputs (n, d).
+        y_train (ndarray): Training targets (n,) or (n, 1).
+        K_true (ndarray, optional): Reference kernel for alignment computation.
+        gamma (float): Kernel bandwidth/lengthscale (default: 1.0, updated by ARD).
+        eps (float): Stability constant for SPD projection (default: 1e-12).
+        lam (float): Ridge regularization for kernel solves (default: 1e-3).
+        X_val, y_val (ndarray, optional): Validation set for RMSE tracking.
+        norm_control (bool): Apply normalization in gradient updates (default: False).
+        baseline (bool): If True, skip learning and use M=I (default: False).
+        ARD (bool or tuple): If True, refine M via GP-ARD (default: False).
+        X_full (ndarray, optional): Full input set for K_true alignment.
+        alignf (bool): Compute alignment-based kernel weighting (default: False).
+        X_train_full (ndarray, optional): Full training inputs for alignf.
+        y_train_full (ndarray, optional): Full training targets for alignf.
+        each_iter (bool): Apply ARD at each iteration if True (default: True).
+        M_true (ndarray, optional): Ground-truth metric for eigenvector alignment.
+        kernel_type (str): 'MahalanobisLaplace', 'LaplaceSquared', or 'Matern' (default: 'MahalanobisLaplace').
+        trace_norm (bool): Normalize tr(M)=d if True (default: True).
+        isotropic (bool): Use isotropic metric if True (default: False).
 
     Returns:
-        M_rfm (ndarray): learned (d,d) SPD metric (trace-normalized).
-        alpha (ndarray): posterior weights (n,).
-        list_align (list): alignment values per iteration (empty if K_true is None).
-        list_rmse (list): RMSE values per iteration (initial RMSE included).
-        gamma (float): final kernel parameter (may change if ARD used).
+        tuple: (M_rfm, alpha, list_align, list_rmse, gamma, K_rfm, list_align_yy,
+                list_rmse_rfm_test, list_angles, list_angles_weighted, output_scale).
+            - M_rfm: Learned SPD metric (d, d), trace-normalized.
+            - alpha: Posterior GP weights (n,).
+            - list_align: Kernel alignment with K_true per iteration.
+            - list_rmse: Training RMSE per iteration (includes initial).
+            - gamma: Final kernel parameter.
+            - K_rfm: Final kernel matrix (n, n).
+            - list_align_yy: Alignment with yy^T per iteration.
+            - list_rmse_rfm_test: Validation RMSE per iteration (None if no validation).
+            - list_angles: Average eigenvector alignment with M_true per iteration.
+            - list_angles_weighted: Weighted eigenvector alignment per iteration.
+            - output_scale: Learned kernel output scale.
     """
     # Input X, y, Km, T
     # M initially identity matrix
@@ -281,7 +342,9 @@ def train_rfm(T, X_train, y_train, K_true=None, gamma=1.0, eps=1e-12, lam=1e-3,
 
     # add the initial RMSE with initial M (identity matrix)
     if kernel_type == 'MahalanobisLaplace':
-        K_init = K_mah(X1=X_train, X2=X_train, M=M_rfm, gamma=gamma, var=output_scale)
+        K_init = K_mah(X1=X_train, X2=X_train, M=M_rfm, gamma=gamma, var=output_scale,squared=False)
+    elif kernel_type == 'LaplaceSquared':
+        K_init = K_mah(X1=X_train, X2=X_train, M=M_rfm, gamma=gamma, var=output_scale,squared=True)
     elif kernel_type == 'Matern':
         K_init = K_matern(X1=X_train, X2=X_train, M_=M_rfm, gamma_=gamma, var_=output_scale, numpy_out=True)
 
@@ -296,14 +359,18 @@ def train_rfm(T, X_train, y_train, K_true=None, gamma=1.0, eps=1e-12, lam=1e-3,
 
     if K_true is not None:
         if kernel_type == 'MahalanobisLaplace':
-            K_init_full = K_mah(X1=X_full, X2=X_full, M=M_rfm, gamma=gamma, var=output_scale)
+            K_init_full = K_mah(X1=X_full, X2=X_full, M=M_rfm, gamma=gamma, var=output_scale,squared=False)
+        elif kernel_type == 'LaplaceSquared':
+            K_init_full = K_mah(X1=X_full, X2=X_full, M=M_rfm, gamma=gamma, var=output_scale,squared=True)
         elif kernel_type == 'Matern':
             K_init_full = K_matern(X1=X_full, X2=X_full, M_=M_rfm, gamma_=gamma, var_=output_scale, numpy_out=True)
         list_align.append(kernel_alignment(K_true, K_init_full))
 
     if X_val is not None and y_val is not None:
         if kernel_type == 'MahalanobisLaplace':
-            K_tetr = K_mah(X1=X_val, X2=X_train, M=M_rfm, gamma=gamma, var=output_scale)
+            K_tetr = K_mah(X1=X_val, X2=X_train, M=M_rfm, gamma=gamma, var=output_scale,squared=False)
+        elif kernel_type == 'LaplaceSquared':
+            K_tetr = K_mah(X1=X_val, X2=X_train, M=M_rfm, gamma=gamma, var=output_scale,squared=True)
         elif kernel_type == 'Matern':
             K_tetr = K_matern(X1=X_val, X2=X_train, M_=M_rfm, gamma_=gamma, var_=output_scale, numpy_out=True)
 
@@ -329,7 +396,9 @@ def train_rfm(T, X_train, y_train, K_true=None, gamma=1.0, eps=1e-12, lam=1e-3,
         if y_train_full is not None and X_train_full is not None:
             target_kernel = np.outer(y_train_full, y_train_full)
             if kernel_type == 'MahalanobisLaplace':
-                K_init = K_mah(X1=X_train_full, X2=X_train_full, M=M_rfm, gamma=gamma, var=output_scale)
+                K_init = K_mah(X1=X_train_full, X2=X_train_full, M=M_rfm, gamma=gamma, var=output_scale,squared=False)
+            elif kernel_type == 'LaplaceSquared':
+                K_init = K_mah(X1=X_train_full, X2=X_train_full, M=M_rfm, gamma=gamma, var=output_scale,squared=True)
             elif kernel_type == 'Matern':
                 K_init = K_matern(X1=X_train_full, X2=X_train_full, M_=M_rfm, gamma_=gamma, var_=output_scale, numpy_out=True)
 
@@ -348,7 +417,9 @@ def train_rfm(T, X_train, y_train, K_true=None, gamma=1.0, eps=1e-12, lam=1e-3,
         # for t in trange(T, desc="RFM Training"):
         for t in range(T):
             if kernel_type == 'MahalanobisLaplace':
-                K_m = K_mah(X1=X_train, X2=X_train, M=M_rfm, gamma=gamma, var=output_scale)
+                K_m = K_mah(X1=X_train, X2=X_train, M=M_rfm, gamma=gamma, var=output_scale,squared=False)
+            elif kernel_type == 'LaplaceSquared':
+                K_m = K_mah(X1=X_train, X2=X_train, M=M_rfm, gamma=gamma, var=output_scale,squared=True)
             elif kernel_type == 'Matern':
                 K_m = K_matern(X1=X_train, X2=X_train, M_=M_rfm, gamma_=gamma, var_=output_scale, numpy_out=True)
 
@@ -380,18 +451,19 @@ def train_rfm(T, X_train, y_train, K_true=None, gamma=1.0, eps=1e-12, lam=1e-3,
                 trace = np.trace(M_rfm)
                 M_rfm = (d / trace) * M_rfm
 
-            # M_rfm += 1e-12 * np.trace(M_rfm)/d * np.eye(d) # add small jitter to the diagonal to ensure SPD
-            # M_rfm = 0.5*(M_rfm + M_rfm.T)
-
             # compute K_rfm with updated M
             if kernel_type == 'MahalanobisLaplace':
-                K_rfm = K_mah(X1=X_train, X2=X_train, M=M_rfm, gamma=gamma, var=output_scale)
+                K_rfm = K_mah(X1=X_train, X2=X_train, M=M_rfm, gamma=gamma, var=output_scale, squared=False)
+            elif kernel_type == 'LaplaceSquared':
+                K_rfm = K_mah(X1=X_train, X2=X_train, M=M_rfm, gamma=gamma, var=output_scale, squared=True)
             elif kernel_type == 'Matern':
                 K_rfm = K_matern(X1=X_train, X2=X_train, M_=M_rfm, gamma_=gamma, var_=output_scale, numpy_out=True)
 
             if K_true is not None:
                 if kernel_type == 'MahalanobisLaplace':
-                    K_full = K_mah(X1=X_full, X2=X_full, M=M_rfm, gamma=gamma, var=output_scale)
+                    K_full = K_mah(X1=X_full, X2=X_full, M=M_rfm, gamma=gamma, var=output_scale, squared=False)
+                elif kernel_type == 'LaplaceSquared':
+                    K_full = K_mah(X1=X_full, X2=X_full, M=M_rfm, gamma=gamma, var=output_scale, squared=True)
                 elif kernel_type == 'Matern':
                     K_full = K_matern(X1=X_full, X2=X_full, M_=M_rfm, gamma_=gamma, var_=output_scale, numpy_out=True)
 
@@ -409,7 +481,9 @@ def train_rfm(T, X_train, y_train, K_true=None, gamma=1.0, eps=1e-12, lam=1e-3,
                     # ensure symmetry
                     M_rfm = (M_rfm + M_rfm.T) / 2
                 if kernel_type == 'MahalanobisLaplace':
-                    K_rfm = K_mah(X1=X_train, X2=X_train, M=M_rfm, gamma=gamma, var=output_scale)
+                    K_rfm = K_mah(X1=X_train, X2=X_train, M=M_rfm, gamma=gamma, var=output_scale, squared=False)
+                elif kernel_type == 'LaplaceSquared':
+                    K_rfm = K_mah(X1=X_train, X2=X_train, M=M_rfm, gamma=gamma, var=output_scale, squared=True)
                 elif kernel_type == 'Matern': 
                     K_rfm = K_matern(X1=X_train, X2=X_train, M_=M_rfm, gamma_=gamma, var_=output_scale, numpy_out=True)
 
@@ -435,7 +509,9 @@ def train_rfm(T, X_train, y_train, K_true=None, gamma=1.0, eps=1e-12, lam=1e-3,
 
             if X_val is not None and y_val is not None:
                 if kernel_type == 'MahalanobisLaplace':
-                    K_tetr = K_mah(X1=X_val, X2=X_train, M=M_rfm, gamma=gamma, var=output_scale)
+                    K_tetr = K_mah(X1=X_val, X2=X_train, M=M_rfm, gamma=gamma, var=output_scale, squared=False)
+                elif kernel_type == 'LaplaceSquared':
+                    K_tetr = K_mah(X1=X_val, X2=X_train, M=M_rfm, gamma=gamma, var=output_scale, squared=True)
                 elif kernel_type == 'Matern':
                     K_tetr = K_matern(X1=X_val, X2=X_train, M_=M_rfm, gamma_=gamma, var_=output_scale, numpy_out=True)
                 y_rfm_test = K_tetr @ alpha
@@ -467,7 +543,9 @@ def train_rfm(T, X_train, y_train, K_true=None, gamma=1.0, eps=1e-12, lam=1e-3,
                 M_rfm = (M_rfm + M_rfm.T) / 2
             
             if kernel_type == 'MahalanobisLaplace':
-                K_rfm = K_mah(X1=X_train, X2=X_train, M=M_rfm, gamma=gamma, var=output_scale)
+                K_rfm = K_mah(X1=X_train, X2=X_train, M=M_rfm, gamma=gamma, var=output_scale, squared=False)
+            elif kernel_type == 'LaplaceSquared':
+                K_rfm = K_mah(X1=X_train, X2=X_train, M=M_rfm, gamma=gamma, var=output_scale, squared=True)
             elif kernel_type == 'Matern': 
                 K_rfm = K_matern(X1=X_train, X2=X_train, M_=M_rfm, gamma_=gamma, var_=output_scale, numpy_out=True)
 
@@ -547,11 +625,12 @@ def train_rfm(T, X_train, y_train, K_true=None, gamma=1.0, eps=1e-12, lam=1e-3,
         rmse_rfm = np.sqrt(np.mean((y_train - y_rfm)**2))
         list_rmse.append(rmse_rfm)
         list_align_yy.append(kernel_alignment_yy_centered(K_rfm, y_train.flatten()))
-        # print(f"Train RMSE: {rmse_rfm:.4f}, alignment with yy^T: {list_align_yy[-1]:.4f}")
 
         if X_val is not None and y_val is not None:
                 if kernel_type == 'MahalanobisLaplace':
-                    K_tetr = K_mah(X1=X_val, X2=X_train, M=M_rfm, gamma=gamma, var=1.0)
+                    K_tetr = K_mah(X1=X_val, X2=X_train, M=M_rfm, gamma=gamma, var=1.0, squared=False)
+                elif kernel_type == 'LaplaceSquared':
+                    K_tetr = K_mah(X1=X_val, X2=X_train, M=M_rfm, gamma=gamma, var=1.0, squared=True)
                 elif kernel_type == 'Matern':
                     K_tetr = K_matern(X1=X_val, X2=X_train, M_=M_rfm, gamma_=gamma, var_=1.0, numpy_out=True)
                 y_rfm_test = K_tetr @ alpha
@@ -587,13 +666,24 @@ def train_rfm(T, X_train, y_train, K_true=None, gamma=1.0, eps=1e-12, lam=1e-3,
 class MahalanobisLaplaceKernel_ARD(gpytorch.kernels.Kernel):
     """
     Mahalanobis Laplace Kernel with Automatic Relevance Determination (ARD).
-    K(x, y) = exp(-||x - y||_M / ls), where ||x - y||_M = sqrt((x - y)^T M (x - y))
-    where M = diag(w^2) is a diagonal metric matrix with learnable parameters w.
-    The length-scale ls is also learnable.
-    Inputs:
-    - input_dim: Dimensionality of the input data.
-    Outputs:
-    - Kernel function that can be used in GPyTorch models.
+    
+    Computes K(x, y) = exp(-||x - y||_M / ls) where ||x - y||_M = sqrt((x - y)^T M (x - y))
+    and M = diag(w^2) is a diagonal metric with learnable ARD weights w. Length-scale ls is also learnable.
+    
+    Args:
+        input_dim (int): Input dimensionality.
+        trace_norm (bool): Normalize w to satisfy ||w||^2 = d if True (default: True).
+        isotropic (bool): If True, use isotropic metric (single shared w); if False, learn per-dimension w (default: False).
+    
+    Attributes:
+        raw_w (Parameter): Raw unconstrained ARD weights (d,), transformed as w via Positive constraint.
+        raw_ls (Parameter): Raw unconstrained length-scale, constrained to [0.05, 5.0].
+        w (property): Scaled weights ensuring ||w||^2 = d if trace_norm=True.
+        ls (property): Length-scale parameter with safety checks.
+    
+    Methods:
+        forward(x1, x2, diag=False): Compute kernel between x1 and x2. Returns (n1, n2) or (n1,) if diag=True.
+        metric_matrix(): Returns M = diag(w^2) as diagonal matrix.
     """
     is_stationary = True
     def __init__(self, input_dim, trace_norm=True, isotropic=False, **kwargs):
@@ -662,11 +752,22 @@ class MahalanobisLaplaceKernel_ARD(gpytorch.kernels.Kernel):
 class ExactGP(gpytorch.models.ExactGP):
     """
     Exact GP model with Mahalanobis Laplace Kernel and ARD.
+    
+    Wrapper around GPyTorch's ExactGP with zero mean and ScaleKernel for learning
+    output scale during training.
+    
+    Args:
+        x (Tensor): Training inputs (n, d).
+        y (Tensor): Training targets (n,).
+        likelihood (Likelihood): GPyTorch likelihood (e.g., GaussianLikelihood).
+        base_kernel (Kernel): Base kernel (e.g., MahalanobisLaplaceKernel_ARD).
+    
+    Methods:
+        forward(x): Return MultivariateNormal distribution for input x.
     """
     def __init__(self, x, y, likelihood, base_kernel):
         super().__init__(x, y, likelihood)
         self.mean_module  = gpytorch.means.ZeroMean() # zero mean
-        # self.mean_module  = gpytorch.means.ConstantMean() # constant mean
         self.covar_module = gpytorch.kernels.ScaleKernel(base_kernel) # defines kernel with learnable metric matrix M, initialize with full_metric=False so diagonal (ARD)
     
     def forward(self, x):
@@ -677,22 +778,35 @@ class ExactGP(gpytorch.models.ExactGP):
 
 def train_gp_ARD(T, X_train, y_train, X_test=None, y_test=None, M_hat=None, trace_norm=True, isotropic=False):
     """
-    Train a Gaussian Process with Mahalanobis Laplace Kernel and Automatic Relevance Determination (ARD).
-
-    This block performs lightweight input validation and prepares numeric types for the downstream
-    GP training routine.
-
+    Train GP with Mahalanobis Laplace Kernel and ARD.
+    
+    Learns a diagonal metric M = diag(w^2) via GP-ARD by rotating data by M_hat's
+    eigenvectors, training a MahalanobisLaplaceKernel_ARD with Adam optimizer and
+    early stopping, then rotating back to original space.
+    This is done to rescale the results obtained with RFM methods.
+        
     Args:
-        T (int): Number of training iterations (must be > 0).
-        X_train (array-like): Training inputs of shape (n, d).
-        y_train (array-like): Training targets of shape (n,) or (n, 1).
-        X_test (array-like, optional): Test inputs (m, d).
-        y_test (array-like, optional): Test targets (m,) or (m, 1).
-        M_hat (array-like): Initial Mahalanobis metric (d, d). Will be symmetrized and projected
-                            to be positive semidefinite if necessary.
-
+        T (int): Number of training iterations.
+        X_train (Tensor): Training inputs (n, d), float32.
+        y_train (Tensor): Training targets (n,), float32.
+        X_test (Tensor, optional): Test inputs (m, d).
+        y_test (Tensor, optional): Test targets (m,).
+        M_hat (ndarray or Tensor): Initial SPD metric (d, d) for rotation.
+        trace_norm (bool): Normalize w to ||w||^2 = d if True (default: True).
+        isotropic (bool): Use isotropic metric if True (default: False).
+    
     Returns:
-        M_star, model, likelihood, gamma_ard  (see function return later).
+        tuple: (M_star, model, likelihood, gamma_ard, out_scale).
+            - M_star: Learned SPD metric (d, d), float32.
+            - model: Trained ExactGP instance.
+            - likelihood: GaussianLikelihood instance.
+            - gamma_ard: Inverse of learned length-scale (1/ls).
+            - out_scale: Learned kernel output scale.
+    
+    Notes:
+        - Uses median heuristic for length-scale initialization.
+        - Early stopping with patience=30 based on marginal log-likelihood.
+        - Returns M_star = U @ diag(w_opt^2) @ U.T in original space.
     """
     # make sure y_train is of shape (n,)
     if len(y_train.shape) > 1 and y_train.shape[1] == 1:
@@ -725,7 +839,7 @@ def train_gp_ARD(T, X_train, y_train, X_test=None, y_test=None, M_hat=None, trac
     U = U.to(device, dtype=dtype)
     Z = X_train @ U # rotated inputs
 
-    likelihood = gpytorch.likelihoods.GaussianLikelihood().to(device)
+    likelihood = gpytorch.likelihoods.GaussianLikelihood().to(device) # define Gaussian likelihood
     kernel = MahalanobisLaplaceKernel_ARD(input_dim=Z.shape[1],trace_norm=trace_norm, isotropic=isotropic).to(device) # define kernel with learnable metric matrix M, initialize with full_metric=False so diagonal (ARD)
     with torch.no_grad():
         # initialize  w0 = sqrt(v) = 1/ell0

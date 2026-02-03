@@ -34,30 +34,50 @@ def softplus_inv(y):
     return math.log(math.exp(y) - 1.0)
 
 class MahalanobisLaplaceKernel(Kernel):
-    """MahalanobisLaplaceKernel(input_dim, full_metric=True)
+    """MahalanobisLaplaceKernel(input_dim, full_metric=True, M_true=None, trace_norm=True, squared=False)
 
     Laplace (exponential) kernel using a learnable Mahalanobis metric:
         k(x, x') = exp(-gamma * sqrt((x-x')^T M (x-x')))
+    or if squared=True:
+        k(x, x') = exp(-gamma * (x-x')^T M (x-x'))
 
     M is guaranteed positive-definite and parameterized either as:
-      - full_metric=True: M = L L^T, L is lower-triangular (learned packed raw_tril)
-      - full_metric=False: M = diag(w^2), w is a learned positive vector (raw_w)
+    - full_metric=True: M = L L^T, L is lower-triangular (learned packed raw_tril)
+    - full_metric=False: M = diag(w^2), w is a learned positive vector (raw_w)
+
+    Parameters
+    ----------
+    input_dim : int
+        Input dimensionality.
+    full_metric : bool, default=True
+        If True, learn full metric matrix M; if False, learn diagonal metric.
+    M_true : array-like, optional
+        If provided, uses this fixed metric instead of learning (registered as buffer).
+    trace_norm : bool, default=True
+        If True, normalize so trace(M) = input_dim to avoid scale identifiability with gamma.
+    squared : bool, default=False
+        If True, uses squared Mahalanobis distance (no sqrt).
 
     Key points
+    ----------
     - gamma is a positive scalar (raw_gamma -> constraint/softplus).
-    - L (or w) is scaled so trace(M) == input_dim to avoid scale identifiability
-      with gamma.
-    - Numerical safeguards: softplus on diagonals, tiny jitter, epsilons in
-      normalizations; metric_matrix() returns a symmetrized M.
+    - L (or w) is scaled so trace(M) == input_dim when trace_norm=True.
+    - If M_true is provided, it overrides the learned metric (fixed during training).
+    - Numerical safeguards: softplus on diagonals, tiny jitter (1e-6), epsilons in
+    normalizations; metric_matrix() returns a symmetrized M.
     - forward(x1, x2, diag=False) transforms inputs by L or w, computes pairwise
-      Euclidean distances, and returns exp(-gamma * distance). If diag=True
-      returns a vector of ones for identical inputs.
+    distances, and returns exp(-gamma * distance). If diag=True returns a vector
+    of ones for identical inputs.
 
-    Learnable parameters (registered): raw_gamma, raw_tril (if full), raw_w (if diag).
+    Learnable parameters (registered)
+    ----------------------------------
+    raw_gamma : always registered (even when M_true is used)
+    raw_tril : if full_metric=True (lower-triangular packed)
+    raw_w : if full_metric=False (positive diagonal weights)
     """
     
-    is_stationary = True
-    def __init__(self, input_dim, full_metric=True, M_true=None, trace_norm=True, **kwargs):
+    is_stationary = True # this kernel depends only on x-x', not on absolute location
+    def __init__(self, input_dim, full_metric=True, M_true=None, trace_norm=True, squared=False, **kwargs):
         super().__init__()
         dtype = torch.float32
         self.input_dim = input_dim
@@ -67,6 +87,7 @@ class MahalanobisLaplaceKernel(Kernel):
         self.register_constraint("raw_gamma", Positive())
         self.full_metric = full_metric
         self.trace_norm = trace_norm  # always normalize trace(M) = d
+        self.squared = squared
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         
         if full_metric:
@@ -95,9 +116,11 @@ class MahalanobisLaplaceKernel(Kernel):
 
     @property
     def gamma(self):
+        # gamma is always learnable, even if M_true is provided (since it can still scale the distance)
         return self.raw_gamma_constraint.transform(self.raw_gamma)
 
     def _L(self):
+        """ Returns the lower-triangular matrix L such that M = L L^T """
         d = self.input_dim
         L = self.raw_tril.new_zeros(d, d)  # match device/dtype of params, create zero matrix
         i, j = torch.tril_indices(d, d) # get indices for lower-triangular
@@ -130,12 +153,29 @@ class MahalanobisLaplaceKernel(Kernel):
         
         return 0.5 * (M + M.T)  # make sure M is symmetric
 
-    def forward(self, x1, x2, diag=False, **params):
+    def forward(self, x1, x2, **params):
         """
-        Computes the Mahalanobis Laplace kernel between x1 and x2:
+        Computes the Mahalanobis Laplace kernel between x1 and x2.
+                
+        If squared=False (default):
             k(x1, x2) = exp(-gamma * sqrt((x1-x2)^T M (x1-x2)))
-        where M is the learned metric matrix.
-        If diag=True, returns only the diagonal elements (for identical inputs).
+        If squared=True:
+            k(x1, x2) = exp(-gamma * (x1-x2)^T M (x1-x2))
+
+        The metric matrix M is either learned (if full_metric=True: full M via Cholesky L L^T, 
+        if full_metric=False: diagonal M) or fixed (if M_true was provided).
+
+        Parameters
+        ----------
+        x1, x2 : torch.Tensor
+            Input tensors of shape (n1, d) and (n2, d).
+        **params : dict
+            Additional kernel parameters (unused, for GPyTorch compatibility).
+
+        Returns
+        -------
+        torch.Tensor
+            Kernel matrix of shape (n1, n2).
         """
 
         if self.full_metric: # If using full metric, compute L such that M = L L^T
@@ -145,18 +185,17 @@ class MahalanobisLaplaceKernel(Kernel):
             w = self.raw_w_constraint.transform(self.raw_w)  # >0
             w = (self.input_dim / (w.pow(2).sum() + 1e-12)).sqrt() * w  # scale w so that trace(M)=d
             x1t, x2t = x1 * w, x2 * w # scale each dimension
-
-        if diag:
-            # For x1==x2, distance is zero → kernel diag is 1
-            # GPyTorch only calls diag when x1==x2 in practice.
-            return x1t.new_ones(x1t.shape[-2]) # shape (n,)
         
         if self.M_true is not None:
             # compute the Mahalanobis distance with the true M
             diff = x1.unsqueeze(-2) - x2.unsqueeze(-3)     # [n1, n2, d]
             M = self.M_true
             # compute (x1 - x2)^T M (x1 - x2) for all pairs
-            dist = torch.sqrt(torch.einsum('...i,ij,...j->...', diff, M, diff) + 1e-12)  # add small epsilon for numerical stability
+            if self.squared:
+                dist = torch.einsum('...i,ij,...j->...', diff, M, diff)  # squared distance
+            else:
+                dist = torch.sqrt(torch.einsum('...i,ij,...j->...', diff, M, diff) + 1e-12)  # add small epsilon for numerical stability
+
             return torch.exp(-self.gamma * dist)
 
         diff = x1t.unsqueeze(-2) - x2t.unsqueeze(-3)     # [n1, n2, d]
@@ -164,11 +203,40 @@ class MahalanobisLaplaceKernel(Kernel):
         return torch.exp(-self.gamma * dist)
 
 class ExactGPModel(gpytorch.models.ExactGP):
-    """Exact GP model with Mahalanobis Laplace Kernel."""
+    """
+    ExactGPModel - Exact Gaussian Process model wrapper for GPyTorch.
+
+    Wraps a GPyTorch ExactGP with zero mean and supports multiple kernel types:
+    - 'MahalanobisLaplace': Custom Mahalanobis-Laplace kernel with learnable metric M
+    - 'LaplaceSquared': Squared variant of Mahalanobis-Laplace kernel  
+    - 'Matern': Standard Matérn kernel (ν=1.5) with optional ARD (anisotropic lengthscales)
+
+    All kernels are wrapped with ScaleKernel to learn signal variance (outputscale).
+
+    Parameters
+    ----------
+    X : torch.Tensor
+        Training inputs, shape (n, d).
+    y : torch.Tensor
+        Training targets, shape (n,).
+    likelihood : gpytorch.likelihoods.Likelihood
+        Likelihood function (typically GaussianLikelihood).
+    base_kernel : gpytorch.kernels.Kernel, optional
+        Pre-constructed kernel for MahalanobisLaplace or LaplaceSquared types.
+    kernel_type : str, default='MahalanobisLaplace'
+        Type of kernel: 'MahalanobisLaplace', 'LaplaceSquared', or 'Matern'.
+    anisotropic : bool, default=True
+        For Matern kernel only: if True, uses ARD (separate lengthscale per dimension).
+
+    Notes
+    -----
+    - Uses ZeroMean prior for the mean function.
+    - For Matern: constructs kernel internally with ν=1.5.
+    - For MahalanobisLaplace/LaplaceSquared: expects base_kernel to be provided.
+    """
     def __init__(self, X, y, likelihood, base_kernel=None, kernel_type='MahalanobisLaplace',anisotropic=True):
         super().__init__(X, y, likelihood)
         self.mean_module = gpytorch.means.ZeroMean()
-        # self.mean_module = gpytorch.means.ConstantMean()
         if kernel_type == 'Matern':
             if anisotropic:
                 ard_lengths = X.shape[1]
@@ -176,8 +244,9 @@ class ExactGPModel(gpytorch.models.ExactGP):
                 ard_lengths = None
             self.covar_module = gpytorch.kernels.ScaleKernel(gpytorch.kernels.MaternKernel(nu=1.5, ard_num_dims=ard_lengths))  # adds signal variance
             
-            # sqrt_M = sqrtm_psd(M_)
         elif kernel_type == 'MahalanobisLaplace':
+            self.covar_module = gpytorch.kernels.ScaleKernel(base_kernel)  # adds signal variance
+        elif kernel_type == 'LaplaceSquared':
             self.covar_module = gpytorch.kernels.ScaleKernel(base_kernel)  # adds signal variance
 
     def forward(self, x):
@@ -185,33 +254,76 @@ class ExactGPModel(gpytorch.models.ExactGP):
         cov = self.covar_module(x)
         return gpytorch.distributions.MultivariateNormal(mean, cov)
 
-
-# @njit(parallel=True, fastmath=True)
 def train_gp(T, X_train, y_train, X_test=None, y_test=None, full_metric=False, M_true=None, kernel_type='MahalanobisLaplace', trace_norm=True, align_yy_bool=False, rmse_train_bool=False, anisotropic=True):
     """
-    Train a Gaussian Process (Exact GP) with a Mahalanobis–Laplace kernel and return the trained model plus diagnostics.
-    Args:
-        T (int): Maximum number of training iterations.
-        X_train (torch.Tensor): Training inputs, shape (n, d).
-        y_train (torch.Tensor): Training targets, shape (n,) or (n, 1). If (n,1) it will be flattened.
-        X_test (torch.Tensor, optional): Optional test inputs used to compute RMSE during training.
-        y_test (torch.Tensor, optional): Optional test targets used to compute RMSE during training.
-        full_metric (bool, optional): If True, learn a full metric matrix M for the Mahalanobis kernel;
-                                      otherwise a restricted (e.g. diagonal) metric is used. Default False.
-        K_true (optional): Placeholder for a ground-truth kernel (not used by this function).
-    Returns:
-        tuple: (model, likelihood, K_gp_np, list_loss, M_gp, gamma)
-            - model: Trained gpytorch ExactGPModel (set to eval mode on return).
-            - likelihood: Trained gpytorch GaussianLikelihood.
-            - K_gp_np (np.ndarray): Learned kernel/covariance matrix on X_train as a NumPy array.
-            - list_loss (list[float]): Negative marginal log likelihood values recorded each iteration.
-            - M_gp (torch.Tensor): Learned metric matrix from the kernel.
-            - gamma (float): Learned kernel scale parameter (scalar).
-    Notes:
-        - The function sets torch default dtype to float32.
-        - It flattens targets of shape (n,1) to (n,).
-        - Uses Adam optimizer and records an initial RMSE (train and optionally test) before training.
-        - Implements simple early stopping (patience=30) and restores the best model state.
+    Train a Gaussian Process (Exact GP) with flexible kernel choices and return the trained model plus diagnostics.
+
+    Supports three kernel types:
+    - 'MahalanobisLaplace': Custom Mahalanobis-Laplace kernel with learnable metric M
+    - 'LaplaceSquared': Squared variant of Mahalanobis-Laplace kernel
+    - 'Matern': Standard Matérn kernel (ν=1.5) with optional ARD
+
+    Parameters
+    ----------
+    T : int
+        Maximum number of training iterations.
+    X_train : torch.Tensor
+        Training inputs, shape (n, d).
+    y_train : torch.Tensor
+        Training targets, shape (n,) or (n, 1). If (n, 1) it will be flattened.
+    X_test : torch.Tensor, optional
+        Test inputs for RMSE computation during training.
+    y_test : torch.Tensor, optional
+        Test targets for RMSE computation during training.
+    full_metric : bool, default=False
+        For Mahalanobis kernels: if True, learn full metric matrix M (via Cholesky);
+        if False, learn diagonal metric (ARD-like).
+    M_true : torch.Tensor or np.ndarray, optional
+        Ground-truth metric matrix for alignment tracking (only for MahalanobisLaplace).
+    kernel_type : str, default='MahalanobisLaplace'
+        Kernel type: 'MahalanobisLaplace', 'LaplaceSquared', or 'Matern'.
+    trace_norm : bool, default=True
+        For Mahalanobis kernels: if True, normalize trace(M) = d to avoid scale identifiability.
+    align_yy_bool : bool, default=False
+        If True, track kernel alignment with yy^T during training.
+    rmse_train_bool : bool, default=False
+        If True, compute and track training RMSE at each iteration.
+    anisotropic : bool, default=True
+        For Matern kernel: if True, use ARD (separate lengthscale per dimension).
+
+    Returns
+    -------
+    tuple : (model, likelihood, K_gp_np, list_loss, M_gp, gamma, list_rmse_train, 
+            list_rmse_test, list_align_yy, list_angles, list_angles_weighted)
+        model : ExactGPModel
+            Trained GP model (in eval mode).
+        likelihood : gpytorch.likelihoods.GaussianLikelihood
+            Trained likelihood.
+        K_gp_np : np.ndarray
+            Learned kernel matrix on X_train, shape (n, n).
+        list_loss : list[float]
+            Negative marginal log likelihood values per iteration.
+        M_gp : torch.Tensor or None
+            Learned metric matrix M (None for Matern kernel).
+        gamma : float or None
+            Learned kernel scale parameter (None for Matern kernel).
+        list_rmse_train : list[float]
+            Training RMSE per iteration (if rmse_train_bool=True, else only initial value).
+        list_rmse_test : list[float]
+            Test RMSE per iteration (if X_test/y_test provided, else empty).
+        list_align_yy : list[float]
+            Kernel alignment with yy^T per iteration (if align_yy_bool=True, else empty).
+        list_angles : list[float]
+            Average eigenvector alignment with M_true (if M_true provided, else empty).
+        list_angles_weighted : list[float]
+            Eigenvalue-weighted eigenvector alignment (if M_true provided, else empty).
+
+    Notes
+    -----
+    - Uses Adam optimizer (lr=0.01) with early stopping (patience=30).
+    - Sets torch default dtype to float32.
+    - Automatically moves data to GPU if available.
+    - Restores best model state based on minimum loss before early stopping.
     """
 
     # make sure y_train is of shape (n,)
@@ -229,16 +341,19 @@ def train_gp(T, X_train, y_train, X_test=None, y_test=None, full_metric=False, M
     likelihood = gpytorch.likelihoods.GaussianLikelihood()
     # if kernel_type == 'Matern':
     if kernel_type == 'MahalanobisLaplace':
-        kernel = MahalanobisLaplaceKernel(input_dim=X_train.shape[1], full_metric=full_metric, trace_norm=trace_norm) # define kernel with learnable metric matrix M
+        kernel = MahalanobisLaplaceKernel(input_dim=X_train.shape[1], full_metric=full_metric, trace_norm=trace_norm,squared=False) # define kernel with learnable metric matrix M
         model = ExactGPModel(X_train, y_train, likelihood, kernel)
-
-    if kernel_type == 'Matern':
+    elif kernel_type == 'LaplaceSquared':
+        kernel = MahalanobisLaplaceKernel(input_dim=X_train.shape[1], full_metric=full_metric, trace_norm=trace_norm, squared=True) # define kernel with learnable metric matrix M
+        model = ExactGPModel(X_train, y_train, likelihood, kernel, kernel_type='LaplaceSquared')
+    elif kernel_type == 'Matern':
         model = ExactGPModel(X_train, y_train, likelihood, kernel_type='Matern', anisotropic=anisotropic)
+    else:
+        raise ValueError("kernel_type must be 'MahalanobisLaplace', 'LaplaceSquared', or 'Matern'")
 
     model.train(); likelihood.train()
-    optimizer = torch.optim.Adam(model.parameters(), lr=0.01) # before 0.05
-    # scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, mode='min', factor=0.5, patience=10, threshold=1e-4, min_lr=1e-6, verbose=True)
-    mll = gpytorch.mlls.ExactMarginalLogLikelihood(likelihood, model)
+    optimizer = torch.optim.Adam(model.parameters(), lr=0.01) # basic Adam optimizer
+    mll = gpytorch.mlls.ExactMarginalLogLikelihood(likelihood, model) # marginal log likelihood
 
     list_loss = []
     list_align_yy = []
@@ -264,12 +379,13 @@ def train_gp(T, X_train, y_train, X_test=None, y_test=None, full_metric=False, M
             rmse_test = torch.sqrt(torch.mean((y_test - mean_test)**2))
             list_rmse_test.append(rmse_test.item())
        
-        pred_train = likelihood(model(X_train))  # or X_test
+        pred_train = likelihood(model(X_train))  # predictions on train set
         mean_train = pred_train.mean
-        rmse_train = torch.sqrt(torch.mean((y_train - mean_train)**2))
+        rmse_train = torch.sqrt(torch.mean((y_train - mean_train)**2)) # train RMSE
         list_rmse_train.append(rmse_train.item())
 
     if M_true is not None and kernel_type=='MahalanobisLaplace':
+        # if M_true is provided, compute initial alignment of eigenvectors
         lam_t, eig_vecs_true = np.linalg.eigh(M_true)
         tmp_M = model.covar_module.base_kernel.metric_matrix().detach().cpu().numpy()
         _, eig_vecs_learned = np.linalg.eigh(tmp_M)
@@ -288,12 +404,12 @@ def train_gp(T, X_train, y_train, X_test=None, y_test=None, full_metric=False, M
     # for i in trange(T, desc="GP Training"):
     for i in range(T):
         model.train(); likelihood.train()
-        optimizer.zero_grad()
-        out = model(X_train)
+        optimizer.zero_grad()      # zero gradients
+        out = model(X_train)    # forward pass
         loss = -mll(out, y_train)   # negative log marginal likelihood
-        loss.backward()
-        optimizer.step()
-        list_loss.append(loss.item())
+        loss.backward()      # backpropagate
+        optimizer.step()     # update parameters
+        list_loss.append(loss.item()) 
 
         # compute the RMSE on train and test sets
         with torch.no_grad():
@@ -365,11 +481,9 @@ def train_gp(T, X_train, y_train, X_test=None, y_test=None, full_metric=False, M
         return model.covar_module.base_kernel(Xc, Xc).to_dense()
 
     K_gp = trained_kernel_matrix(X_train)      # or any comparison set Xc
-    # K_rfm = torch.tensor(K_rfm_np, dtype=K_gp.dtype)
     K_gp_np = K_gp.cpu().numpy()
-    # M_gp = model.covar_module.base_kernel.metric_matrix()
 
-    if kernel_type=='MahalanobisLaplace':
+    if kernel_type=='MahalanobisLaplace' or kernel_type=='LaplaceSquared':
         gamma = model.covar_module.base_kernel.gamma.detach().cpu().numpy().item()
         M_gp = model.covar_module.base_kernel.metric_matrix()
     else:
@@ -381,17 +495,50 @@ def train_gp(T, X_train, y_train, X_test=None, y_test=None, full_metric=False, M
 
 
 class ExactGPModel_RFM(gpytorch.models.ExactGP):
-    """Exact GP model with Mahalanobis Laplace Kernel."""
+    """
+    ExactGPModel_RFM - Exact GP model wrapper that uses a fixed (RFM-learned) metric.
+
+    Wraps a GPyTorch ExactGP with zero mean and supports multiple kernel types.
+    Unlike ExactGPModel, this class uses a pre-learned metric matrix M_ (from Recursive Feature Machines) that is fixed during GP training.
+
+    Supported kernel types:
+    - 'MahalanobisLaplace': Custom Mahalanobis-Laplace kernel with fixed metric M_
+    - 'LaplaceSquared': Squared variant of Mahalanobis-Laplace kernel with fixed metric M_
+    - 'Matern': Standard Matérn kernel (ν=1.5) with input transformation via sqrt(M_)
+
+    All kernels are wrapped with ScaleKernel to learn signal variance (outputscale).
+
+    Parameters
+    ----------
+    X : torch.Tensor
+        Training inputs, shape (n, d).
+    y : torch.Tensor
+        Training targets, shape (n,).
+    likelihood : gpytorch.likelihoods.Likelihood
+        Likelihood function (typically GaussianLikelihood).
+    base_kernel : gpytorch.kernels.Kernel
+        Pre-constructed kernel (MahalanobisLaplaceKernel, ScaleKernel, etc.).
+    kernel_type : str, default='MahalanobisLaplace'
+        Type of kernel: 'MahalanobisLaplace', 'LaplaceSquared', or 'Matern'.
+    M_ : torch.Tensor or np.ndarray, optional
+        Fixed metric matrix (required for Matern, used for alignment in MahalanobisLaplace).
+
+    Notes
+    -----
+    - Uses ZeroMean prior for the mean function.
+    - For Matern: computes sqrt(M_) and applies input transformation x_transformed = x @ sqrt(M_)^T.
+    - For MahalanobisLaplace/LaplaceSquared: M_ is set as M_true (fixed buffer) in the base kernel.
+    - The metric M_ is NOT learned during training; only gamma, outputscale, and noise are learned.
+    - Stores sqrt_M and kernel_type as instance attributes for Matern kernel handling.
+    """
     def __init__(self, X, y, likelihood, base_kernel, kernel_type='MahalanobisLaplace', M_=None):
         super().__init__(X, y, likelihood)
         self.mean_module = gpytorch.means.ZeroMean()
-        # self.mean_module = gpytorch.means.ConstantMean()
         if kernel_type == 'Matern':
             # For Matern we expect a fully constructed ScaleKernel (passed as base_kernel)
             # Save sqrt_M for input transformation and assign the provided kernel as covar_module
             device = X.device if isinstance(X, torch.Tensor) else 'cuda' if torch.cuda.is_available() else 'cpu'
             sqrt_M = sqrtm_psd(M_)
-            # self.sqrt_M = torch.tensor(sqrt_M, dtype=torch.float32, device=device)
             self.sqrt_M = sqrt_M.to(device=device, dtype=torch.float32)
             self.covar_module = base_kernel
             self.kernel_type = 'Matern'
@@ -399,9 +546,38 @@ class ExactGPModel_RFM(gpytorch.models.ExactGP):
             # For the custom Laplace kernel we construct a ScaleKernel wrapping it
             self.covar_module = gpytorch.kernels.ScaleKernel(base_kernel)  # adds signal variance
             self.kernel_type = 'MahalanobisLaplace'
+        elif kernel_type == 'LaplaceSquared':
+            self.covar_module = gpytorch.kernels.ScaleKernel(base_kernel)  # adds signal variance
+            self.kernel_type = 'LaplaceSquared'
+
         self.base_kernel = base_kernel
 
     def forward(self, x):
+        """
+        Forward pass: compute GP predictions by transforming inputs via fixed metric and evaluating kernel.
+        
+        For Matern kernel: applies input transformation x_transformed = x @ sqrt(M_)^T before 
+        passing to the kernel, effectively using the fixed metric M_ as a learned length-scale matrix.
+        
+        For MahalanobisLaplace/LaplaceSquared: passes inputs directly; the fixed metric M_ is 
+        already built into the base kernel as M_true.
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input tensor, shape (n, d).
+
+        Returns
+        -------
+        gpytorch.distributions.MultivariateNormal
+            Posterior GP distribution with mean and covariance.
+
+        Notes
+        -----
+        - Automatically handles device and dtype conversion of sqrt_M for Matern kernels.
+        - For Matern: sqrt_M is computed once during initialization via sqrtm_psd(M_).
+        - The fixed metric M_ is never updated during training.
+        """
         if self.kernel_type == 'Matern':
             # check if both have the same dtype and device
             device = x.device if isinstance(x, torch.Tensor) else 'cuda' if torch.cuda.is_available() else 'cpu'
@@ -416,6 +592,60 @@ class ExactGPModel_RFM(gpytorch.models.ExactGP):
 
 
 def get_gpy_model(Xtr, ytr, M_, gamma_, var_=1.0, nu=1.5, no_noise=False, kernel_type='MahalanobisLaplace', trace_norm=True, it=75):    
+    """
+    Create and train a GP model with fixed RFM-learned metric.
+
+    Constructs an ExactGPModel_RFM with a pre-learned metric matrix M_ from RFM training,
+    then fine-tunes only the noise parameter while keeping the base kernel frozen. This is 
+    typically used after RFM training to build a GP with the learned metric for predictions.
+
+    Supports three kernel types:
+    - 'MahalanobisLaplace': Custom Mahalanobis-Laplace kernel with fixed M_
+    - 'LaplaceSquared': Squared variant with fixed M_
+    - 'Matern': Standard Matérn kernel (ν) with input transformation via sqrt(M_)
+
+    Parameters
+    ----------
+    Xtr : torch.Tensor or np.ndarray
+        Training inputs, shape (n, d).
+    ytr : torch.Tensor or np.ndarray
+        Training targets, shape (n,).
+    M_ : torch.Tensor or np.ndarray
+        Fixed metric matrix from RFM, shape (d, d). Must be positive definite.
+    gamma_ : float
+        Kernel scale parameter from RFM. Clamped to [1e-6, 20] range.
+    var_ : float, default=1.0
+        Initial signal variance (outputscale). Frozen during training.
+    nu : float, default=1.5
+        Smoothness parameter for Matern kernel (only used if kernel_type='Matern').
+    no_noise : bool, default=False
+        If True, fixes noise to 1e-4; otherwise learns noise.
+    kernel_type : str, default='MahalanobisLaplace'
+        Kernel type: 'MahalanobisLaplace', 'LaplaceSquared', or 'Matern'.
+    trace_norm : bool, default=True
+        For Mahalanobis kernels: if True, normalize trace(M_) = d.
+    it : int, default=75
+        Number of training iterations for noise optimization.
+
+    Returns
+    -------
+    tuple : (model, likelihood)
+        model : ExactGPModel_RFM
+            Trained GP model (in eval mode, float32).
+        likelihood : gpytorch.likelihoods.GaussianLikelihood
+            Trained likelihood with optimized noise (in eval mode, float32).
+
+    Notes
+    -----
+    - Works in float64 during training, converts to float32 for inference.
+    - Automatically projects M_ to SPD if it has eigenvalues <= 1e-6.
+    - Freezes base kernel parameters (gamma, M_) and outputscale during training.
+    - Only optimizes noise parameter via Adam (lr=0.05) for 'it' iterations.
+    - For Matern: sets lengthscale to 1.0 since input transformation handles metric.
+    - Clamps raw_outputscale and raw_noise to [-10, 10] during training for stability.
+    - Moves all data to GPU if available.
+    """
+
     if gamma_ <= 1e-6:
         gamma_ = 1.0
     elif gamma_ >= 20:
@@ -433,26 +663,29 @@ def get_gpy_model(Xtr, ytr, M_, gamma_, var_=1.0, nu=1.5, no_noise=False, kernel
     if torch.any(M_eigvals <= 1e-6):
         M_ = project_to_spd(M_)
 
-    # likelihood = gpytorch.likelihoods.GaussianLikelihood()
     likelihood = gpytorch.likelihoods.GaussianLikelihood(noise_constraint=gpytorch.constraints.GreaterThan(1e-4)).to(device=device, dtype=dtype)
-    # mean = gpytorch.means.ConstantMean()
     if kernel_type == 'Matern':
         outputscale_constraint = Interval(1e-3, 10.0)
         
-        kern = gpytorch.kernels.ScaleKernel(gpytorch.kernels.MaternKernel(nu=nu),outputscale_constraint=outputscale_constraint)
-        gamma_t = torch.tensor(gamma_, dtype=dtype, device=device)
+        kern = gpytorch.kernels.ScaleKernel(gpytorch.kernels.MaternKernel(nu=nu),outputscale_constraint=outputscale_constraint) # define the kernel
+        gamma_t = torch.tensor(gamma_, dtype=dtype, device=device) # compute lengthscale from gamma and nu
         # Clamp gamma to avoid extreme lengthscales
-        gamma_t = torch.clamp(gamma_t, min=1e-2, max=1e2)
-        ell = torch.sqrt(torch.tensor(2.0 * nu, dtype=dtype, device=device)) / gamma_t
-        kern.base_kernel.lengthscale = ell.to(device)
-        model = ExactGPModel_RFM(Xtr, ytr, likelihood, kern, kernel_type='Matern', M_=M_)
+        gamma_t = torch.clamp(gamma_t, min=1e-2, max=1e2)  # avoid extreme values
+        ell = torch.sqrt(torch.tensor(2.0 * nu, dtype=dtype, device=device)) / gamma_t # lengthscale
+        # kern.base_kernel.lengthscale = ell.to(device)
+        kern.base_kernel.lengthscale = torch.tensor(1.0, dtype=dtype, device=device) # set to 1.0 since we will transform inputs
+        model = ExactGPModel_RFM(Xtr, ytr, likelihood, kern, kernel_type='Matern', M_=M_) # pass M_ for input transformation
     elif kernel_type == 'MahalanobisLaplace':
-        kern = MahalanobisLaplaceKernel(input_dim=Xtr.shape[1], full_metric=True, M_true=M_, trace_norm=trace_norm)
+        kern = MahalanobisLaplaceKernel(input_dim=Xtr.shape[1], full_metric=True, M_true=M_, trace_norm=trace_norm, squared=False)
         kern.raw_gamma.data = torch.tensor(softplus_inv(gamma_), dtype=dtype, device=device)
         model = ExactGPModel_RFM(Xtr, ytr, likelihood, kern, kernel_type='MahalanobisLaplace')
 
-    # device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = model.to(device=device, dtype=dtype); likelihood = likelihood.to(device)
+    elif kernel_type == 'LaplaceSquared':
+        kern = MahalanobisLaplaceKernel(input_dim=Xtr.shape[1], full_metric=True, M_true=M_, trace_norm=trace_norm, squared=True)
+        kern.raw_gamma.data = torch.tensor(softplus_inv(gamma_), dtype=dtype, device=device)
+        model = ExactGPModel_RFM(Xtr, ytr, likelihood, kern, kernel_type='LaplaceSquared')
+
+    model = model.to(device=device, dtype=dtype); likelihood = likelihood.to(device) 
     Xtr = Xtr.to(device)
     ytr = ytr.to(device)
 
@@ -467,9 +700,7 @@ def get_gpy_model(Xtr, ytr, M_, gamma_, var_=1.0, nu=1.5, no_noise=False, kernel
         likelihood.noise = torch.tensor(1e-4, dtype=dtype)
         likelihood.raw_noise.requires_grad = False  # freeze noise
 
-    # keep the outputscale learnable
-    # model.covar_module.raw_outputscale.requires_grad = True 
-    # model.covar_module.outputscale = 1.0
+    # freeze the outputscale
     model.covar_module.raw_outputscale.requires_grad = False
 
     # train the noise too
@@ -480,27 +711,25 @@ def get_gpy_model(Xtr, ytr, M_, gamma_, var_=1.0, nu=1.5, no_noise=False, kernel
         model.mean_module.constant.requires_grad = True
 
     model.train(); likelihood.train()
-    mll = gpytorch.mlls.ExactMarginalLogLikelihood(likelihood, model)
+    mll = gpytorch.mlls.ExactMarginalLogLikelihood(likelihood, model) # marginal log likelihood
+    # use Adam optimizer
     opt = torch.optim.Adam([p for p in model.parameters() if p.requires_grad] + 
                         [p for p in likelihood.parameters() if p.requires_grad], lr=0.05)
         
-    
-    # for _ in trange(it, desc="GP Training"):
     for _ in range(it):
         model.train(); likelihood.train()
         opt.zero_grad()
-        # loss = -mll(model(model.train_inputs[0]), model.train_targets)  # NMLL train
         out  = model(Xtr)     # <-- forward pass
-        loss = -mll(out, ytr)
-        loss.backward()
+        loss = -mll(out, ytr)  # negative log marginal likelihood
+        loss.backward()   # backpropagate
         opt.step()
         with torch.no_grad():
             # to avoid extreme values, clamp the lengthscale
             if hasattr(model.covar_module, "raw_outputscale"):
-                model.covar_module.raw_outputscale.data.clamp_(-10.0, 10.0)
+                model.covar_module.raw_outputscale.data.clamp_(-10.0, 10.0)  # clamp outputscale
             # also clamp noise
             if hasattr(likelihood, "raw_noise"):
-                likelihood.raw_noise.data.clamp_(-10.0, 10.0)
+                likelihood.raw_noise.data.clamp_(-10.0, 10.0)  # clamp noise
 
     # set the model to float32 and eval mode before returning
     model = model.to(dtype=torch.float32); likelihood = likelihood.to(dtype=torch.float32)

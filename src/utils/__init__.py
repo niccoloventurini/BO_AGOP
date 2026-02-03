@@ -1,4 +1,4 @@
-from .synt_data import create_synthetic_data, K_mah, create_synth_joint, compute_kl_divergence, toy_data
+from .synt_data import create_synthetic_data, K_mah, create_synth_joint, compute_kl_divergence, toy_data, toy_data_neg, colville_neg, low_rank_deterministic, low_rank_deterministic_test
 from .kernel_alignment import kernel_alignment, kernel_alignment_yy, kernel_alignment_centered, kernel_alignment_yy_centered
 from .GP import MahalanobisLaplaceKernel, ExactGPModel, train_gp, get_gpy_model
 from .RFM_class import RFM, project_to_spd

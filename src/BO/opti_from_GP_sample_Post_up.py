@@ -1,7 +1,8 @@
-from utils import GPOracle, RFM, train_gp, get_gpy_model
+from utils import GPOracle, RFM, train_gp, get_gpy_model, TorchStandardScaler
 import torch
 import gpytorch
 from botorch.acquisition import LogExpectedImprovement
+from botorch.acquisition.analytic import UpperConfidenceBound
 from botorch.optim import optimize_acqf
 from botorch.fit import fit_gpytorch_mll
 from gpytorch.mlls import ExactMarginalLogLikelihood
@@ -29,17 +30,16 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 dtype = torch.float32
 repo_root = "/content/drive/MyDrive/MSc/BO_AGOP"
 
-# list_seed = [0,1,2]
 list_seed = [0,1,2,3,4]
-list_dim = [5,10,30,50]#,30,50]
-# list_dim = [20]#,30,50]
+# list_dim = [5,10,30,50]#,30,50]
+list_dim = [50]#,30,50]
 budget = 500
 b =  1
 
 d_use = 2
 
 bool_Laplacian = True  # True for Laplacian kernel, False for Matern kernel
-forcing_zeros = True
+forcing_zeros = False
 bool_full = False
 bool_matern_anisotropic = True  # True for anisotropic Matern, False for isotropic Matern
 
@@ -60,7 +60,7 @@ for d in list_dim:
     # )
     # os.makedirs(folder, exist_ok=True) 
     
-    os.makedirs(fr'src\Fig\BO\Post_20_it\d{d}_used_{d_use}_{kernel_type}', exist_ok=True)
+    os.makedirs(fr'src\Fig\BO\Post_20_it_norm\d{d}_used_{d_use}_{kernel_type}', exist_ok=True)
 
     bounds = torch.stack([torch.full((d,), -b), torch.full((d,), b)]).to(torch.double)
     # all_idx = set(range(d))
@@ -94,18 +94,27 @@ for d in list_dim:
 
         train_X = torch.tensor([], device=device, dtype=dtype); train_X = torch.cat([train_X, first_X])
         train_Y = torch.tensor([], device=device, dtype=dtype); train_Y = torch.cat([train_Y, first_Y])
+        y_seed = []
+        yscaler = TorchStandardScaler()
 
         for i in trange(budget, desc=f"GP dim {d} seed {seed}"):
+            # normalize the data
+            if train_Y.shape[0] > 5:
+                train_Y_norm = yscaler.fit_transform(train_Y)
+            else:
+                train_Y_norm = train_Y
+
             if i % 20 == 0 or i == 0:
                 model_gp, likelihood_gp, K_gp, _, M_gp, gamma_gp, _, _, _, _, _ = train_gp(
-                    T=250, X_train=train_X.to(dtype=dtype), y_train=train_Y.to(dtype=dtype), X_test=None, y_test=None, full_metric=False, kernel_type=kernel_type, anisotropic=bool_matern_anisotropic
+                    T=250, X_train=train_X.to(dtype=dtype), y_train=train_Y_norm.to(dtype=dtype), X_test=None, y_test=None, full_metric=False, kernel_type=kernel_type, anisotropic=bool_matern_anisotropic
                 )
 
-            covar_module = copy.deepcopy(model_gp.covar_module)
-            mean_module  = copy.deepcopy(model_gp.mean_module)
+                covar_module = copy.deepcopy(model_gp.covar_module)
+                mean_module  = copy.deepcopy(model_gp.mean_module)
+
             gp_ = SingleTaskGP(
                 train_X=train_X.double(),
-                train_Y=train_Y.double(),
+                train_Y=train_Y_norm.double(),
                 covar_module=covar_module,
                 mean_module=mean_module,
             )
@@ -117,8 +126,8 @@ for d in list_dim:
             # fit_gpytorch_mll(mll)
 
             # Train Cost Model
-            fmax = torch.max(train_Y)
-            lei = LogExpectedImprovement(gp_, best_f=torch.max(train_Y), maximize=True)
+            lei = LogExpectedImprovement(gp_, best_f=torch.max(train_Y_norm), maximize=True)
+            # lei = UpperConfidenceBound(gp_, beta=1.0, maximize=True)
             new_x, acq_value = optimize_acqf(
                 acq_function=lei,
                 bounds=bounds,
@@ -135,39 +144,45 @@ for d in list_dim:
             # update training points
             train_X = torch.cat([train_X, new_x])
             train_Y = torch.cat([train_Y, new_y])
-            y_compute_gp = torch.cat([y_compute_gp, new_y])
+            y_seed.append(new_y.detach().squeeze())
 
-        print(f"Max true value of GP dim {d} seed {seed}: ", float(y_compute_gp.max().item()))
+        y_compute_gp = torch.cat([y_compute_gp, torch.stack(y_seed)])
+        print(f"Max true value of GP dim {d} seed {seed}: ", float(torch.stack(y_seed).max().item()))
 
         if bool_Laplacian and bool_full:
             train_X = torch.tensor([], device=device, dtype=dtype); train_X = torch.cat([train_X, first_X])
             train_Y = torch.tensor([], device=device, dtype=dtype); train_Y = torch.cat([train_Y, first_Y])
-
+            y_seed = []
+            yscaler = TorchStandardScaler()
             for i in trange(budget, desc=f"GP Full dim {d} seed {seed}"):
                 # Train GP
+                # normalize the data
+                if train_Y.shape[0] > 5:
+                    train_Y_norm = yscaler.fit_transform(train_Y)
+                else:
+                    train_Y_norm = train_Y
                 # update each 10 iterations the full metric
                 if i % 20 == 0 or i == 0:
                     model_gp_full, likelihood_gp_full, _, _, M_gp_full, gamma_gp_full, _, _, _, _, _ = train_gp(
-                        T=250, X_train=train_X.to(dtype=torch.float32), y_train=train_Y.to(dtype=torch.float32), X_test=None, y_test=None, full_metric=True, kernel_type=kernel_type
+                        T=250, X_train=train_X.to(dtype=torch.float32), y_train=train_Y_norm.to(dtype=torch.float32), X_test=None, y_test=None, full_metric=True, kernel_type=kernel_type
                     )
                 
-                covar_module = copy.deepcopy(model_gp_full.covar_module)
-                mean_module  = copy.deepcopy(model_gp_full.mean_module)
+                    covar_module = copy.deepcopy(model_gp_full.covar_module)
+                    mean_module  = copy.deepcopy(model_gp_full.mean_module)
+
                 gp_full = SingleTaskGP(
                     train_X=train_X.double(),
-                    train_Y=train_Y.double(),
+                    train_Y=train_Y_norm.double(),
                     covar_module=covar_module,
                     mean_module=mean_module,
                 )
                 
                 gp_full.likelihood = copy.deepcopy(likelihood_gp_full)
                 gp_full.eval(); gp_full.likelihood.eval()
-                # mll = ExactMarginalLogLikelihood(likelihood=gp_full.likelihood, model=gp_full)
-                # fit_gpytorch_mll(mll)
 
                 # Train Cost Model
-                fmax = torch.max(train_Y)
-                lei = LogExpectedImprovement(gp_full, best_f=torch.max(train_Y), maximize=True)
+                lei = LogExpectedImprovement(gp_full, best_f=torch.max(train_Y_norm), maximize=True)
+                # lei = UpperConfidenceBound(gp_full, beta=1.0, maximize=True)
                 new_x, acq_value = optimize_acqf(
                     acq_function=lei,
                     bounds=bounds,
@@ -184,13 +199,22 @@ for d in list_dim:
                 # update training points
                 train_X = torch.cat([train_X, new_x])
                 train_Y = torch.cat([train_Y, new_y])
-                y_compute_gp_full = torch.cat([y_compute_gp_full, new_y])
+                y_seed.append(new_y.detach().squeeze())
+            y_compute_gp_full = torch.cat([y_compute_gp_full, torch.stack(y_seed)])
 
         train_X = torch.tensor([], device=device, dtype=dtype); train_X = torch.cat([train_X, first_X])
         train_Y = torch.tensor([], device=device, dtype=dtype); train_Y = torch.cat([train_Y, first_Y])
+        y_seed = []
+        yscaler = TorchStandardScaler()
 
         for i in trange(budget, desc=f"RFM dim {d} seed {seed}"):
-            train_X_np = train_X.to(device='cpu').numpy(); train_Y_np = train_Y.to(device='cpu').numpy()    
+            # normalize the data
+            if train_Y.shape[0] > 5:
+                train_Y_norm = yscaler.fit_transform(train_Y)
+            else:
+                train_Y_norm = train_Y
+
+            train_X_np = train_X.to(device='cpu').numpy(); train_Y_np = train_Y_norm.to(device='cpu').numpy()    
             if i % 20 == 0 or i == 0:
                 rfm_model = RFM(
                     X_train=train_X_np, y_train=train_Y_np.flatten(), T=3, gamma=1.0, eps=1e-3, lam=1e-3, ARD=False, kernel_type=kernel_type
@@ -198,15 +222,15 @@ for d in list_dim:
                 rfm_model.fit(trace_norm=True)
 
                 gp_rfm, likelihood_rfm = get_gpy_model(
-                    Xtr=train_X, ytr=train_Y.flatten(), gamma_=rfm_model.gamma, var_=1.0, no_noise=False, M_=rfm_model.M_rfm, kernel_type=kernel_type
+                    Xtr=train_X, ytr=train_Y_norm.flatten(), gamma_=rfm_model.gamma, var_=1.0, no_noise=False, M_=rfm_model.M_rfm, kernel_type=kernel_type
                 )
 
-            covar_module = copy.deepcopy(gp_rfm.covar_module)
-            mean_module  = copy.deepcopy(gp_rfm.mean_module)
+                covar_module = copy.deepcopy(gp_rfm.covar_module)
+                mean_module  = copy.deepcopy(gp_rfm.mean_module)
 
             gp_rfm_ = SingleTaskGP(
                 train_X=train_X.double(),
-                train_Y=train_Y.double(),
+                train_Y=train_Y_norm.double(),
                 covar_module=covar_module,
                 mean_module=mean_module,
             )
@@ -216,8 +240,8 @@ for d in list_dim:
             # fit_gpytorch_mll(mll)
 
             # Train Cost Model
-            fmax = torch.max(train_Y)
-            lei = LogExpectedImprovement(gp_rfm_, best_f=torch.max(train_Y), maximize=True)
+            lei = LogExpectedImprovement(gp_rfm_, best_f=torch.max(train_Y_norm), maximize=True)
+            # lei = UpperConfidenceBound(gp_rfm_, beta=1.0, maximize=True)
             new_x, acq_value = optimize_acqf(
                 acq_function=lei,
                 bounds=bounds,
@@ -234,15 +258,24 @@ for d in list_dim:
             # update training points
             train_X = torch.cat([train_X, new_x])
             train_Y = torch.cat([train_Y, new_y])
-            y_compute_rfm = torch.cat([y_compute_rfm, new_y])
+            y_seed.append(new_y.detach().squeeze())
 
-        print(f"Max true value of RFM dim {d} seed {seed}: ", float(y_compute_rfm.max().item()))
+        y_compute_rfm = torch.cat([y_compute_rfm, torch.stack(y_seed)])
+
+        print(f"Max true value of RFM dim {d} seed {seed}: ", float(torch.stack(y_seed).max().item()))
 
         train_X = torch.tensor([], device=device, dtype=dtype); train_X = torch.cat([train_X, first_X])
         train_Y = torch.tensor([], device=device, dtype=dtype); train_Y = torch.cat([train_Y, first_Y])
+        y_seed = []
+        yscaler = TorchStandardScaler()
 
         for i in trange(budget, desc=f"RFM ARD dim {d} seed {seed}"):
-            train_X_np = train_X.to(device='cpu').numpy(); train_Y_np = train_Y.to(device='cpu').numpy()    
+            # normalize the data
+            if train_Y.shape[0] > 5:
+                train_Y_norm = yscaler.fit_transform(train_Y)
+            else:
+                train_Y_norm = train_Y
+            train_X_np = train_X.to(device='cpu').numpy(); train_Y_np = train_Y_norm.to(device='cpu').numpy()    
             if i % 20 == 0 or i == 0:
                 rfm_model_ARD = RFM(
                     X_train=train_X_np, y_train=train_Y_np.flatten(), T=3, gamma=1.0, eps=1e-3, lam=1e-3, ARD=True, each_iter=False, kernel_type=kernel_type
@@ -251,26 +284,23 @@ for d in list_dim:
                 rfm_model_ARD.fit(trace_norm=True)
                 
                 gp_rfm_ard, likelihood_rfm_ard = get_gpy_model(
-                    Xtr=train_X, ytr=train_Y.flatten(), gamma_=rfm_model_ARD.gamma, var_=1.0, no_noise=True, M_=rfm_model_ARD.M_rfm, kernel_type=kernel_type, trace_norm=True
+                    Xtr=train_X, ytr=train_Y_norm.flatten(), gamma_=rfm_model_ARD.gamma, var_=1.0, no_noise=True, M_=rfm_model_ARD.M_rfm, kernel_type=kernel_type, trace_norm=True
                 )
 
-            covar_module = copy.deepcopy(gp_rfm_ard.covar_module)
-            mean_module  = copy.deepcopy(gp_rfm_ard.mean_module)
+                covar_module = copy.deepcopy(gp_rfm_ard.covar_module)
+                mean_module  = copy.deepcopy(gp_rfm_ard.mean_module)
 
-            gp_rfm_ard = SingleTaskGP(
+            gp_rfm_ard_ = SingleTaskGP(
                 train_X=train_X.double(),
-                train_Y=train_Y.double(),
+                train_Y=train_Y_norm.double(),
                 covar_module=covar_module,
                 mean_module=mean_module,
             )
-            gp_rfm_ard.likelihood = copy.deepcopy(likelihood_rfm_ard)
-            gp_rfm_ard.eval(); gp_rfm_ard.likelihood.eval()
-            # mll = ExactMarginalLogLikelihood(likelihood=gp_rfm_ard.likelihood, model=gp_rfm_ard)
-            # fit_gpytorch_mll(mll)
-
+            gp_rfm_ard_.likelihood = copy.deepcopy(likelihood_rfm_ard)
+            gp_rfm_ard_.eval(); gp_rfm_ard_.likelihood.eval()
             # Train Cost Model
-            fmax = torch.max(train_Y)
-            lei = LogExpectedImprovement(gp_rfm_ard, best_f=torch.max(train_Y), maximize=True)
+            lei = LogExpectedImprovement(gp_rfm_ard_, best_f=torch.max(train_Y_norm), maximize=True)
+            # lei = UpperConfidenceBound(gp_rfm_ard_, beta=1.0, maximize=True)
             new_x, acq_value = optimize_acqf(
                 acq_function=lei,
                 bounds=bounds,
@@ -287,15 +317,23 @@ for d in list_dim:
             # update training points
             train_X = torch.cat([train_X, new_x])
             train_Y = torch.cat([train_Y, new_y])
-            y_compute_rfm_ARD = torch.cat([y_compute_rfm_ARD, new_y])
+            y_seed.append(new_y.detach().squeeze())
 
-        print(f"Max true value of RFM ARD dim {d} seed {seed}: ", float(y_compute_rfm_ARD.max().item()))
+        y_compute_rfm_ARD = torch.cat([y_compute_rfm_ARD, torch.stack(y_seed)])
+        print(f"Max true value of RFM ARD dim {d} seed {seed}: ", float(torch.stack(y_seed).max().item()))
 
         train_X = torch.tensor([], device=device, dtype=dtype); train_X = torch.cat([train_X, first_X])
         train_Y = torch.tensor([], device=device, dtype=dtype); train_Y = torch.cat([train_Y, first_Y])
+        y_seed = []
+        yscaler = TorchStandardScaler()
 
         for i in trange(budget, desc=f"RFM ARD each it dim {d} seed {seed}"):
-            train_X_np = train_X.to(device='cpu').numpy(); train_Y_np = train_Y.to(device='cpu').numpy()    
+            # normalize the data
+            if train_Y.shape[0] > 5:
+                train_Y_norm = yscaler.fit_transform(train_Y)
+            else:
+                train_Y_norm = train_Y
+            train_X_np = train_X.to(device='cpu').numpy(); train_Y_np = train_Y_norm.to(device='cpu').numpy()    
 
             if i % 20 == 0 or i == 0:
                 rfm_model_ARD_each_it = RFM(
@@ -305,26 +343,24 @@ for d in list_dim:
                 rfm_model_ARD_each_it.fit(trace_norm=True)
                 
                 gp_rfm_ard_each_it, likelihood_rfm_ard_each_it = get_gpy_model(
-                    Xtr=train_X, ytr=train_Y.flatten(), gamma_=rfm_model_ARD_each_it.gamma, var_=1.0, no_noise=True, M_=rfm_model_ARD_each_it.M_rfm, kernel_type=kernel_type, trace_norm=True
+                    Xtr=train_X, ytr=train_Y_norm.flatten(), gamma_=rfm_model_ARD_each_it.gamma, var_=1.0, no_noise=True, M_=rfm_model_ARD_each_it.M_rfm, kernel_type=kernel_type, trace_norm=True
                 )
 
-            covar_module = copy.deepcopy(gp_rfm_ard_each_it.covar_module)
-            mean_module  = copy.deepcopy(gp_rfm_ard_each_it.mean_module)
+                covar_module = copy.deepcopy(gp_rfm_ard_each_it.covar_module)
+                mean_module  = copy.deepcopy(gp_rfm_ard_each_it.mean_module)
 
-            gp_rfm_ard_each_it = SingleTaskGP(
+            gp_rfm_ard_each_it_ = SingleTaskGP(
                 train_X=train_X.double(),
-                train_Y=train_Y.double(),
+                train_Y=train_Y_norm.double(),
                 covar_module=covar_module,
                 mean_module=mean_module,
             )
-            gp_rfm_ard_each_it.likelihood = copy.deepcopy(likelihood_rfm_ard_each_it)
-            gp_rfm_ard_each_it.eval(); gp_rfm_ard_each_it.likelihood.eval()
-            # mll = ExactMarginalLogLikelihood(likelihood=gp_rfm_ard_each_it.likelihood, model=gp_rfm_ard_each_it)
-            # fit_gpytorch_mll(mll)
+            gp_rfm_ard_each_it_.likelihood = copy.deepcopy(likelihood_rfm_ard_each_it)
+            gp_rfm_ard_each_it_.eval(); gp_rfm_ard_each_it_.likelihood.eval()
 
             # Train Cost Model
-            fmax = torch.max(train_Y)
-            lei = LogExpectedImprovement(gp_rfm_ard_each_it, best_f=torch.max(train_Y), maximize=True)
+            lei = LogExpectedImprovement(gp_rfm_ard_each_it_, best_f=torch.max(train_Y_norm), maximize=True)
+            # lei = UpperConfidenceBound(gp_rfm_ard_each_it_, beta=1.0, maximize=True)
             new_x, acq_value = optimize_acqf(
                 acq_function=lei,
                 bounds=bounds,
@@ -341,9 +377,10 @@ for d in list_dim:
             # update training points
             train_X = torch.cat([train_X, new_x])
             train_Y = torch.cat([train_Y, new_y])
-            y_compute_rfm_ARD_each_it = torch.cat([y_compute_rfm_ARD_each_it, new_y])
+            y_seed.append(new_y.detach().squeeze())
 
-        print(f"Max true value of RFM ARD each it dim {d} seed {seed}: ", float(y_compute_rfm_ARD_each_it.max().item()))
+        y_compute_rfm_ARD_each_it = torch.cat([y_compute_rfm_ARD_each_it, torch.stack(y_seed)])
+        print(f"Max true value of RFM ARD each it dim {d} seed {seed}: ", float(torch.stack(y_seed).max().item()))
 
         # all_idx = set(range(d))
         if forcing_zeros:
@@ -355,8 +392,6 @@ for d in list_dim:
         max_gp_oracle = torch.cat([max_gp_oracle, torch.tensor([tmp_max_gp_oracle], device=device, dtype=dtype)])
         # seed_regret_gp = max_gp_oracle - y_compute_gp; seed_regret_rfm = max_gp_oracle - y_compute_rfm; seed_regret_rfm_ARD = max_gp_oracle - y_compute_rfm_ARD; seed_regret_rfm_ARD_each_it = max_gp_oracle - y_compute_rfm_ARD_each_it
         # regret_gp.extend(seed_regret_gp); regret_rfm.extend(seed_regret_rfm.tolist()); regret_rfm_ARD.extend(seed_regret_rfm_ARD.tolist()); regret_rfm_ARD_each_it.extend(seed_regret_rfm_ARD_each_it.tolist())
-        if bool_Laplacian and bool_full:
-            seed_regret_gp_full = max_gp_oracle - y_compute_gp_full #regret_gp_full.extend(seed_regret_gp_full.tolist())
 
     # seed_regret_gp = max_gp_oracle - y_compute_gp; seed_regret_rfm = max_gp_oracle - y_compute_rfm; seed_regret_rfm_ARD = max_gp_oracle - y_compute_rfm_ARD; seed_regret_rfm_ARD_each_it = max_gp_oracle - y_compute_rfm_ARD_each_it
     # ensure the shape is (num_seeds, budget)
@@ -493,7 +528,7 @@ for d in list_dim:
             'y_compute_rfm_ARD_each_it': y_compute_rfm_ARD_each_it.cpu(),
         }
 
-    data_dir = os.path.join("src", "BO", "Data","Post_20_it")
+    data_dir = os.path.join("src", "BO", "Data","Post_20_it_norm")
     os.makedirs(data_dir, exist_ok=True)
     filename = f"BO_data_d{d}_used_{d_use}_{kernel_type}.pt"
     save_path = os.path.join(data_dir, filename)
@@ -552,7 +587,7 @@ for d in list_dim:
     # make the x and y axis bold
     plt.xticks(fontweight='bold')
     plt.yticks(fontweight='bold')
-    plt.savefig(fr'src\Fig\BO\Post_20_it\d{d}_used_{d_use}_{kernel_type}\avg_regret.png')
+    plt.savefig(fr'src\Fig\BO\Post_20_it_norm\d{d}_used_{d_use}_{kernel_type}\avg_regret.png')
     # save_path = os.path.join(folder, "avg_regret.png")
     # plt.savefig(save_path, dpi=300, bbox_inches="tight")
     plt.close()
@@ -575,10 +610,11 @@ for d in list_dim:
     # plt.ylim([0,7])
     plt.grid(True, which="both", ls="--", linewidth=0.5)
     plt.legend()
+    plt.yscale('log')
     # make the x and y axis bold
     plt.xticks(fontweight='bold')
     plt.yticks(fontweight='bold')
-    plt.savefig(fr'C:\MSc\BO_AGOP\src\Fig\BO\Post_20_it\d{d}_used_{d_use}_{kernel_type}\min_regret.png')
+    plt.savefig(fr'C:\MSc\BO_AGOP\src\Fig\BO\Post_20_it_norm\d{d}_used_{d_use}_{kernel_type}\min_regret.png')
     # save_path = os.path.join(folder, "min_regret.png")
     # plt.savefig(save_path, dpi=300, bbox_inches="tight")
     plt.close()

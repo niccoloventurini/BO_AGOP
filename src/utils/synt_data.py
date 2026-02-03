@@ -18,7 +18,7 @@ def project_to_spd(M, eps=None):
 
 
 
-def K_mah(X1, X2=None, M=None, gamma=1.0, var=1.0, numpy_out=True):
+def K_mah(X1, X2=None, M=None, gamma=1.0, var=1.0, numpy_out=True, squared=False):
     """
     Compute Mahalanobis kernel matrix: K_ij = var * exp(-gamma * d_ij).
 
@@ -53,6 +53,8 @@ def K_mah(X1, X2=None, M=None, gamma=1.0, var=1.0, numpy_out=True):
         M = project_to_spd(M)
 
     dist = cdist(X1, X2, metric='mahalanobis', VI=M) # mahalanobis distances shape (n1,n2), d_ij = sqrt((x_i - x_j)^T * M * (x_i - x_j))
+    if squared:
+        dist = dist**2 # squared distances
     
     if numpy_out:
         return var * np.exp(-gamma * dist) # K_ij = var * exp(-gamma * d_ij) shape (n,n)
@@ -60,7 +62,8 @@ def K_mah(X1, X2=None, M=None, gamma=1.0, var=1.0, numpy_out=True):
         return var * torch.exp(-gamma * torch.tensor(dist))
 
 def cholesky_psd(K, jitter=1e-6, max_tries=3):
-    """Compute the Cholesky decomposition of a positive semi-definite matrix K.
+    """
+    Compute the Cholesky decomposition of a positive semi-definite matrix K.
     If K is not positive definite, add jitter to the diagonal until it is.
     """
     K = 0.5 * (K + K.T)
@@ -91,6 +94,8 @@ def create_synthetic_data(n=100, d=2, gamma=1.0, var=1.0, rotate=False, seed=0, 
         Whether to rotate the axes using a random orthogonal matrix.
     seed : int
         Random seed for reproducibility.
+    isotropic : bool
+        If True, use isotropic length-scales.
     Returns
     -------
     X : numpy.ndarray, shape (n, d)
@@ -126,48 +131,44 @@ def create_synthetic_data(n=100, d=2, gamma=1.0, var=1.0, rotate=False, seed=0, 
     return X, y, K, ls_true, M_true
 
 
-def create_synth_joint(n=100, d=2, m_test=25, gamma=1.0, var=1.0, rotate=False, seed=0, force_zeros=None, kernel_type='MahalanobisLaplace', isotropic=False):
+def create_synth_joint(n=100, d=2, m_test=25, gamma=1.0, var=1.0, rotate=True, seed=0, force_zeros=None, kernel_type='MahalanobisLaplace', isotropic=False,low_rank=None):
     """
-    Generate paired training and test datasets sampled from a Gaussian process prior
-    using the Mahalanobis kernel.
+    Generate paired training and test datasets from GP prior with Mahalanobis kernel.
+    
+    Samples n training and m_test test points uniformly from [-1, 1]^d. Creates a random
+    anisotropic Mahalanobis kernel by sampling per-dimension length-scales ls and optionally
+    applying random rotation. Generates function values ftr ~ N(0, Ktr) and fte from the
+    conditional distribution p(fte | ftr) to ensure consistency.
+    It is possible to force zeros in the precision matrix M_true, which will be projected to SPD, 
+    and to set low rank by setting some length-scales to very large values.
 
-    This routine builds a random anisotropic Mahalanobis kernel by sampling per-dimension
-    length-scales and (optionally) applying a random orthogonal rotation to create a full
-    precision matrix M_true. Training and test inputs are drawn uniformly from [-1, 1]^d.
-    The function computes kernel matrices Ktr, Kte and cross-covariance Ktetr via K_mah,
-    samples ftr ~ N(0, Ktr) using a numerically-stabilised Cholesky, and then samples fte
-    from the conditional distribution p(fte | ftr) with mean Ktetr Ktr^{-1} ftr and covariance
-    Kte - Ktetr Ktr^{-1} Ktetr^T (again with jitter added for stability).
+    Args:
+        n (int): Number of training points (default: 100).
+        d (int): Input dimensionality (default: 2).
+        m_test (int): Number of test points (default: 25).
+        gamma (float): Exponential scale for kernel (default: 1.0).
+        var (float): Kernel amplitude multiplier (default: 1.0).
+        rotate (bool): If True, apply random orthogonal rotation to M_true (default: True).
+        seed (int): Random seed for reproducibility (default: 0).
+        force_zeros (list of int, optional): Dimension indices to zero out in M_true.
+        kernel_type (str): Kernel type: 'MahalanobisLaplace', 'Matern', or 'LaplaceSquared' (default: 'MahalanobisLaplace').
+        isotropic (bool): If True, use isotropic length-scales (default: False).
+        low_rank (list of int, optional): Dimension indices to set to very large length-scales.
 
-    Parameters
-    ----------
-    n : int
-        Number of training points.
-    d : int
-        Input dimension.
-    m_test : int
-        Number of test points.
-    gamma : float
-        Exponential scale used by the Mahalanobis kernel.
-    var : float
-        Amplitude multiplier of the kernel.
-    rotate : bool
-        If True, apply a random orthogonal rotation to produce a full precision matrix.
-    seed : int
-        Random seed for reproducibility.
-
-    Returns
-    -------
-    Xtr : numpy.ndarray, shape (n, d)
-        Training input locations.
-    ytr : numpy.ndarray, shape (n,)
-        Training targets sampled from the GP prior (ftr).
-    Xte : numpy.ndarray, shape (m_test, d)
-        Test input locations.
-    yte : numpy.ndarray, shape (m_test,)
-        Test targets sampled from the same GP function (fte).
-    M_true : numpy.ndarray, shape (d, d)
-        True precision (inverse covariance) matrix used to define the Mahalanobis metric.
+    Returns:
+        tuple: (Xtr, ytr, Xte, yte, M_true, mu_te, z_train, z_test).
+            - Xtr: Training inputs (n, d).
+            - ytr: Training targets sampled from ftr (n,).
+            - Xte: Test inputs (m_test, d).
+            - yte: Test targets sampled from fte (m_test,).
+            - M_true: True precision matrix (d, d), SPD.
+            - mu_te: Conditional mean at test points (m_test,).
+            - z_train, z_test: Random noise used in sampling.
+    
+    Notes:
+        - Length-scales sampled in [exp(log(0.2)), exp(log(2.0))] = [0.2, 2.0].
+        - Uses Cholesky with jitter (1e-10) for numerical stability.
+        - fte sampled from p(fte | ftr) ensuring same underlying function.
     """
 
     rng = np.random.default_rng(seed)
@@ -178,6 +179,15 @@ def create_synth_joint(n=100, d=2, m_test=25, gamma=1.0, var=1.0, rotate=False, 
     # generate random length-scales, between log 0.2 and log 2, for each dimension
     ls = np.exp(rng.uniform(np.log(0.2), np.log(2.0), size=d))
 
+    if low_rank is not None:
+        print("**************** Setting low rank in dimensions:", low_rank," ****************")
+        # if it is not a list, raise error
+        if not isinstance(low_rank, list):
+            raise ValueError("low_rank must be a list of indices.")
+        # set the indices in low_rank to zero in ls
+        for idx in low_rank:
+            ls[idx] = 1e4  # very large lengthscale to simulate zero variance along that dimension
+
     if isotropic:
         ls = np.ones(d) * ls.mean()
 
@@ -185,6 +195,7 @@ def create_synth_joint(n=100, d=2, m_test=25, gamma=1.0, var=1.0, rotate=False, 
     M_true = A.T @ np.diag(1/(ls**2)) @ A # Precision matrix M = A^T * diag(1/ls^2) * A, shape (d,d), diagonal if no rotation, else full and positive definite
 
     if force_zeros is not None:
+        print("=============== Forcing zeros in dimensions:", force_zeros," ===============")
         # if it is not a list, raise error
         if not isinstance(force_zeros, list):
             raise ValueError("force_zeros must be a list of indices.")
@@ -203,6 +214,10 @@ def create_synth_joint(n=100, d=2, m_test=25, gamma=1.0, var=1.0, rotate=False, 
         Ktr  = K_matern(X1=Xtr, X2=Xtr, M_=M_true, gamma_=gamma, nu=1.5, var_=var, numpy_out=True)
         Kte  = K_matern(X1=Xte, X2=Xte, M_=M_true, gamma_=gamma, nu=1.5, var_=var, numpy_out=True)
         Ktetr = K_matern(X1=Xte, X2=Xtr, M_=M_true, gamma_=gamma, nu=1.5, var_=var, numpy_out=True)
+    elif kernel_type == 'LaplaceSquared':
+        Ktr  = K_mah(X1=Xtr, X2=Xtr, M=M_true, gamma=gamma, var=var, squared=True)
+        Kte  = K_mah(X1=Xte, X2=Xte, M=M_true, gamma=gamma, var=var, squared=True)
+        Ktetr = K_mah(X1=Xte, X2=Xtr, M=M_true, gamma=gamma, var=var, squared=True)
 
     
     L = cholesky_psd(Ktr + 1e-10*np.eye(n))
@@ -316,7 +331,29 @@ def compute_kl_divergence(X_train, X_test, M_true, gamma_true, M_mod, gamma_mod,
 
 
 def toy_data(n=100, d=10, n_test=25, seed=0):
-    
+    """
+    Generate synthetic data for regression using a simple deterministic function.
+        The function is defined as y = (sum of the first 10 dimensions of x)^2, which creates a non-linear relationship between inputs and outputs.
+    Parameters
+    ----------
+    n : int
+        Number of training data points to generate (default: 100).
+    d : int
+        Dimensionality of the input space (default: 10).
+    n_test : int    
+        Number of test data points to generate (default: 25).
+    seed : int  
+        Random seed for reproducibility (default: 0).
+    Returns 
+    -------
+    Xtr : numpy.ndarray, shape (n, d)
+        Training input data points, uniformly sampled from [-1, 1]^d.
+    ytr : numpy.ndarray, shape (n,) 
+        Training output data points, computed as y = (sum of the first 10 dimensions of x)^2.
+    Xte : numpy.ndarray, shape (n_test, d)  
+        Test input data points, uniformly sampled from [-1, 1]^d.
+    """
+
     rng = np.random.default_rng(seed)
     # Generate random training and test inputs, both uniformly in [-1,1]^d
     Xtr = rng.uniform(-1, 1, size=(n, d))
@@ -327,13 +364,179 @@ def toy_data(n=100, d=10, n_test=25, seed=0):
     return Xtr, ytr, Xte, yte
 
 
-def toy_data_neg(n=100, d=10, n_test=25, seed=0):
-    
+def toy_data_neg(n=100, d=10, seed=0, Xtr=None):
+    """
+    Generate synthetic data for regression using a simple deterministic function.
+        The function is defined as y = (negative sum of the first 10 dimensions of x)^2, which creates a non-linear relationship between inputs and outputs.
+        This is the same as toy_data but with a negative sign, to create a function with a maximum at the origin instead of a minimum, to test if the methods can capture this type of structure.
+    Parameters
+    ----------
+    n : int
+        Number of training data points to generate (default: 100).
+    d : int
+        Dimensionality of the input space (default: 10).
+    n_test : int    
+        Number of test data points to generate (default: 25).
+    seed : int  
+        Random seed for reproducibility (default: 0).
+    Returns 
+    -------
+    Xtr : numpy.ndarray, shape (n, d)
+        Training input data points, uniformly sampled from [-1, 1]^d.
+    ytr : numpy.ndarray, shape (n,) 
+        Training output data points, computed as y = (sum of the first 10 dimensions of x)^2.
+    Xte : numpy.ndarray, shape (n_test, d)  
+        Test input data points, uniformly sampled from [-1, 1]^d.
+    """
     rng = np.random.default_rng(seed)
     # Generate random training and test inputs, both uniformly in [-1,1]^d
-    Xtr = rng.uniform(-1, 1, size=(n, d))
-    Xte = rng.uniform(-1, 1, size=(n_test, d))
+    if Xtr is None:
+        Xtr = rng.uniform(-1, 1, size=(n, d))
     # gerate the data as, y = (sum_0 to 5 x_i)^2
     ytr = - np.sum(Xtr[:, :10], axis=1)**2
-    yte = - np.sum(Xte[:, :10], axis=1)**2
-    return Xtr, ytr, Xte, yte
+    return Xtr, ytr
+
+def colville_neg(n=100, d=4, seed=0, Xtr=None, bounds=10):
+    """
+    Generate data using the negative Colville function, defined as:
+    f(x) = - [100 * (x1^2 - x2)^2 + (x1 - 1)^2 + (x3 - 1)^2 + 90 * (x3^2 - x4)^2 + 10.1 * ((x2 - 1)^2 + (x4 - 1)^2) + 19.8 * (x2 - 1) * (x4 - 1)]
+    where x = [x1, x2, x3, x4] and each xi is in the range [-bounds, bounds].
+    Parameters:
+    n : int
+        Number of data points to generate.
+    d : int
+        Dimensionality of the input space (should be 4 for Colville function).
+    seed : int
+        Random seed for reproducibility.
+    Xtr : numpy.ndarray, shape (n, d), optional
+        If provided, use these input points instead of generating new ones.
+    bounds : float
+        The range for each dimension is [-bounds, bounds].
+    Returns:    
+    Xtr : numpy.ndarray, shape (n, d)
+        Input data points.
+    ytr : numpy.ndarray, shape (n,)
+        Output data points evaluated using the negative Colville function.
+    """
+    if Xtr is None:
+        rng = np.random.default_rng(seed)
+        Xtr = rng.uniform(-bounds, bounds, size=(n, d))
+    
+    x1 = Xtr[:, 0]
+    x2 = Xtr[:, 1]
+    x3 = Xtr[:, 2]
+    x4 = Xtr[:, 3]
+    ytr = - (100 * (x1**2 - x2)**2 + (x1 - 1)**2 + (x3 - 1)**2 + 90 * (x3**2 - x4)**2 + 10.1 * ((x2 - 1)**2 + (x4 - 1)**2) + 19.8 * (x2 - 1) * (x4 - 1))
+    return Xtr, ytr
+
+def low_rank_deterministic(n=100, d=10, rank=3, sigma=1, seed=0, b=1, A=None, Xtr=None):
+    """
+    Generate data using a low-rank deterministic function defined as:
+    f(x) = exp(-||Ax - c||^2 / (2 * sigma^2))
+    where A is a (rank x d) matrix and c is a (rank,) vector.
+    Parameters:
+    n : int
+        Number of data points to generate.
+    d : int
+        Dimensionality of the input space.
+    rank : int
+        Rank of the matrix A.
+    sigma : float
+        Scale parameter for the exponential function.
+    seed : int
+        Random seed for reproducibility.
+    b : float
+        Bound for input data generation in [-b, b].
+    A : numpy.ndarray, shape (rank, d), optional
+        If provided, use this matrix A instead of generating a new one.
+    Xtr : numpy.ndarray, shape (n, d), optional
+        If provided, use these input points instead of generating new ones.
+    Returns:    
+    Xtr : numpy.ndarray, shape (n, d)
+        Input data points.
+    ytr : numpy.ndarray, shape (n,)
+        Output data points evaluated using the low-rank deterministic function.
+    """
+    if Xtr is None or A is None:
+        rng = np.random.default_rng(seed)
+    if Xtr is None:
+        Xtr = rng.uniform(-b, b, size=(n, d))
+    elif isinstance(Xtr, torch.Tensor):
+        Xtr = Xtr.cpu().numpy()
+    else:
+        Xtr = np.asarray(Xtr, dtype=float)
+        assert Xtr.shape[1] == d
+    if A is None:
+        generator = torch.Generator().manual_seed(seed)
+        div = d - rank
+        random_indices = torch.randperm(d, generator=generator)[:int(div)].tolist()
+        ls = np.exp(rng.uniform(np.log(0.3), np.log(2.0), size=d))
+
+        w = 1/(ls**2)
+        w[random_indices] = 0
+        A_rot, _ = np.linalg.qr(rng.standard_normal((d, d)))  # Random orthogonal matrix to rotate the axes, if rotate=True, else identity
+        A = A_rot.T @ np.diag(w) @ A_rot 
+    
+    z = Xtr @ A.T
+    z_norm = np.linalg.norm(z, axis=1) # l2 norm of each row
+    ytr = np.exp(- (z_norm**2) / (2 * sigma**2))
+
+    return Xtr, ytr
+
+def low_rank_deterministic_test(n=100, d=10, rank=3, sigma=1, seed=0, b=1, A=None, Xtr=None,n_test=100):
+    """
+    Generate data using a low-rank deterministic function defined as:
+    f(x) = exp(-||Ax - c||^2 / (2 * sigma^2))
+    where A is a (rank x d) matrix and c is a (rank,) vector.
+    Parameters:
+    n : int
+        Number of data points to generate.
+    d : int
+        Dimensionality of the input space.
+    rank : int
+        Rank of the matrix A.
+    sigma : float
+        Scale parameter for the exponential function.
+    seed : int
+        Random seed for reproducibility.
+    b : float
+        Bound for input data generation in [-b, b].
+    A : numpy.ndarray, shape (rank, d), optional
+        If provided, use this matrix A instead of generating a new one.
+    Xtr : numpy.ndarray, shape (n, d), optional
+        If provided, use these input points instead of generating new ones.
+    Returns:    
+    Xtr : numpy.ndarray, shape (n, d)
+        Input data points.
+    ytr : numpy.ndarray, shape (n,)
+        Output data points evaluated using the low-rank deterministic function.
+    """
+    rng = np.random.default_rng(seed)
+    if Xtr is None:
+        Xtr = rng.uniform(-b, b, size=(n, d))
+    elif isinstance(Xtr, torch.Tensor):
+        Xtr = Xtr.cpu().numpy()
+    else:
+        Xtr = np.asarray(Xtr, dtype=float)
+        assert Xtr.shape[1] == d
+    if A is None:
+        generator = torch.Generator().manual_seed(seed)
+        div = d - rank
+        random_indices = torch.randperm(d, generator=generator)[:int(div)].tolist()
+        ls = np.exp(rng.uniform(np.log(0.3), np.log(2.0), size=d))
+
+        w = 1/(ls**2)
+        w[random_indices] = 0
+        A_rot, _ = np.linalg.qr(rng.standard_normal((d, d)))  # Random orthogonal matrix to rotate the axes, if rotate=True, else identity
+        A = A_rot.T @ np.diag(w) @ A_rot 
+    
+    z = Xtr @ A.T
+    z_norm = np.linalg.norm(z, axis=1) # l2 norm of each row
+    ytr = np.exp(- (z_norm**2) / (2 * sigma**2))
+
+    X_test = rng.uniform(-b, b, size=(n_test, d))
+    z_test = X_test @ A.T
+    z_test_norm = np.linalg.norm(z_test, axis=1) # l2 norm of each row
+    y_test = np.exp(- (z_test_norm**2) / (2 * sigma**2))
+
+    return Xtr, ytr, X_test, y_test
