@@ -10,4 +10,5 @@ src/latex_img
 src/first_generation_and_training
 src/increasing_datapoints
 src/Open_ML_Dataset
-src/comparison RF_GP
+.venv/
+*.egg-info/

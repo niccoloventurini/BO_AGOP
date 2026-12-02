@@ -1,0 +1,51 @@
+[project]
+name = "bo-agop"
+version = "0.1.0"
+description = "RFM/AGOP metric learning for Gaussian processes and Bayesian optimisation (MSc thesis, N. Venturini)"
+readme = "README.md"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "numpy>=2.1",
+    "scipy>=1.14",
+    "scikit-learn>=1.5",
+    "pandas>=2.2",
+    "matplotlib>=3.9",
+    "seaborn>=0.13",
+    "tqdm>=4.66",
+    "gpytorch>=1.14.2,<1.15",
+    "linear-operator>=0.6,<0.7",
+    "botorch>=0.16.1,<0.17",
+    "openml>=0.15",
+    "torch==2.6.0",
+]
+
+[dependency-groups]
+dev = ["ipykernel>=6.29", "pytest>=8"]
+
+[tool.uv]
+default-groups = ["dev"]
+
+[tool.uv.sources]
+# Windows/macOS (laptop): CPU build. Linux (Renku): CUDA 12.4 build (also runs on CPU).
+torch = [
+    { index = "pytorch-cpu", marker = "sys_platform != 'linux'" },
+    { index = "pytorch-cu124", marker = "sys_platform == 'linux'" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu124"
+url = "https://download.pytorch.org/whl/cu124"
+explicit = true
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["utils*"]
