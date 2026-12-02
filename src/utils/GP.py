@@ -153,53 +153,37 @@ class MahalanobisLaplaceKernel(Kernel):
         
         return 0.5 * (M + M.T)  # make sure M is symmetric
 
-    def forward(self, x1, x2, **params):
+    @staticmethod
+    def _metric_factor(M):
+        """Return F such that M = F F^T (Cholesky, fallback to eigen-sqrt if M is only PSD)."""
+        M = 0.5 * (M + M.T)
+        L, info = torch.linalg.cholesky_ex(M)
+        if int(info) == 0:
+            return L
+        w, U = torch.linalg.eigh(M)
+        return U * w.clamp_min(0).sqrt()  # (U sqrt(w)) (U sqrt(w))^T = M
+
+    def forward(self, x1, x2, diag=False, **params):
         """
-        Computes the Mahalanobis Laplace kernel between x1 and x2.
-                
-        If squared=False (default):
-            k(x1, x2) = exp(-gamma * sqrt((x1-x2)^T M (x1-x2)))
-        If squared=True:
-            k(x1, x2) = exp(-gamma * (x1-x2)^T M (x1-x2))
-
-        The metric matrix M is either learned (if full_metric=True: full M via Cholesky L L^T, 
-        if full_metric=False: diagonal M) or fixed (if M_true was provided).
-
-        Parameters
-        ----------
-        x1, x2 : torch.Tensor
-            Input tensors of shape (n1, d) and (n2, d).
-        **params : dict
-            Additional kernel parameters (unused, for GPyTorch compatibility).
-
-        Returns
-        -------
-        torch.Tensor
-            Kernel matrix of shape (n1, n2).
+        k(x1, x2) = exp(-gamma * ||x1 - x2||_M)   (or squared distance if squared=True).
+        Uses M = F F^T, so (x1-x2)^T M (x1-x2) = ||x1 F - x2 F||^2, and GPyTorch's
+        covar_dist (memory O(n1*n2) instead of O(n1*n2*d)).
         """
-
-        if self.full_metric: # If using full metric, compute L such that M = L L^T
+        if self.M_true is not None:            # fixed metric (e.g. learned by RFM)
+            F = self._metric_factor(self.M_true)
+            x1t, x2t = x1 @ F, x2 @ F
+            square = self.squared
+        elif self.full_metric:                 # learned full metric, M = L L^T
             L = self._L()
-            x1t, x2t = x1 @ L, x2 @ L # transform inputs by L, so that M = L L^T
-        else: # If using diagonal metric, compute w such that M = diag(w^2)
-            w = self.raw_w_constraint.transform(self.raw_w)  # >0
-            w = (self.input_dim / (w.pow(2).sum() + 1e-12)).sqrt() * w  # scale w so that trace(M)=d
-            x1t, x2t = x1 * w, x2 * w # scale each dimension
-        
-        if self.M_true is not None:
-            # compute the Mahalanobis distance with the true M
-            diff = x1.unsqueeze(-2) - x2.unsqueeze(-3)     # [n1, n2, d]
-            M = self.M_true
-            # compute (x1 - x2)^T M (x1 - x2) for all pairs
-            if self.squared:
-                dist = torch.einsum('...i,ij,...j->...', diff, M, diff)  # squared distance
-            else:
-                dist = torch.sqrt(torch.einsum('...i,ij,...j->...', diff, M, diff) + 1e-12)  # add small epsilon for numerical stability
+            x1t, x2t = x1 @ L, x2 @ L
+            square = False                     # same behaviour as before (see note below)
+        else:                                  # learned diagonal metric, M = diag(w^2)
+            w = self.raw_w_constraint.transform(self.raw_w)
+            w = (self.input_dim / (w.pow(2).sum() + 1e-12)).sqrt() * w   # trace(M) = d
+            x1t, x2t = x1 * w, x2 * w
+            square = False                     # same behaviour as before (see note below)
 
-            return torch.exp(-self.gamma * dist)
-
-        diff = x1t.unsqueeze(-2) - x2t.unsqueeze(-3)     # [n1, n2, d]
-        dist = torch.linalg.vector_norm(diff, ord=2, dim=-1) # [n1, n2]
+        dist = self.covar_dist(x1t, x2t, diag=diag, square_dist=square, **params)
         return torch.exp(-self.gamma * dist)
 
 class ExactGPModel(gpytorch.models.ExactGP):

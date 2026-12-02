@@ -17,6 +17,20 @@ def project_to_spd(M, eps=None):
     return U @ np.diag(w_clipped) @ U.T
 
 
+def _metric_factor_np(M):
+    """Return F such that M = F F^T (Cholesky, fallback to eigen-sqrt if M is only PSD)."""
+    M = 0.5 * (M + M.T)
+    try:
+        return np.linalg.cholesky(M)
+    except np.linalg.LinAlgError:
+        w, U = np.linalg.eigh(M)
+        return U * np.sqrt(np.clip(w, 0, None))
+
+def mahalanobis_cdist(X1, X2, M):
+    """Same as cdist(X1, X2, 'mahalanobis', VI=M), but much faster."""
+    F = _metric_factor_np(M)
+    return cdist(X1 @ F, X2 @ F, metric='euclidean')
+
 
 def K_mah(X1, X2=None, M=None, gamma=1.0, var=1.0, numpy_out=True, squared=False):
     """
@@ -51,8 +65,8 @@ def K_mah(X1, X2=None, M=None, gamma=1.0, var=1.0, numpy_out=True, squared=False
     eigvals = np.linalg.eigvalsh(M)
     if np.any(eigvals <= 1e-6):
         M = project_to_spd(M)
-
-    dist = cdist(X1, X2, metric='mahalanobis', VI=M) # mahalanobis distances shape (n1,n2), d_ij = sqrt((x_i - x_j)^T * M * (x_i - x_j))
+        
+    dist = mahalanobis_cdist(X1, X2, M) # mahalanobis distances shape (n1,n2), d_ij = sqrt((x_i - x_j)^T * M * (x_i - x_j))
     if squared:
         dist = dist**2 # squared distances
     

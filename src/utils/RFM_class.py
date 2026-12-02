@@ -5,7 +5,7 @@ import torch, gpytorch
 from gpytorch.constraints import Positive, Interval
 from scipy.optimize import linear_sum_assignment
 from .k_matern import K_matern
-from .synt_data import K_mah
+from .synt_data import K_mah, mahalanobis_cdist
 from .kernel_alignment import kernel_alignment_yy_centered, kernel_alignment
 
 def gradient_wrt_X_kern(X, alpha, M_, gamma=1.0, eps=1e-12, K_train=None, norm_control=False, kernel_type='MahalanobisLaplace',ytr=None, nu=1.5):
@@ -15,7 +15,7 @@ def gradient_wrt_X_kern(X, alpha, M_, gamma=1.0, eps=1e-12, K_train=None, norm_c
     """
     M_ = 0.5 * (M_ + M_.T) # ensure symmetry
 
-    r = cdist(X, X, metric='mahalanobis', VI=M_)
+    r = mahalanobis_cdist(X, X, M_)
     # r = np.maximum(r, eps)  # Avoid division by zero
 
     r = np.where(r < 1e-4, np.zeros(1, dtype=np.float64), r) # avoid division by zero
@@ -70,8 +70,9 @@ def gradient_wrt_X_kern(X, alpha, M_, gamma=1.0, eps=1e-12, K_train=None, norm_c
 
     XM = X @ M_  # shape (n,d)
 
-    aKX = (alpha[None, :, None] * K_grad[:, :, None] * XM[None, :, :]).sum(axis=1) # shape (n,n,d)
-    coeff = (alpha[None, :] * K_grad).sum(axis=1)  # shape (n,)
+    A = alpha[None, :] * K_grad      # shape (n, n)
+    aKX = A @ XM                     # shape (n, d)
+    coeff = A.sum(axis=1)            # shape (n,)
     aKz = coeff[:, None] * XM  # shape (n,d)
     if kernel_type == 'MahalanobisLaplace':
         G = (aKX - aKz) * (-gamma)  # shape (n,d)
@@ -423,15 +424,14 @@ def train_rfm(T, X_train, y_train, K_true=None, gamma=1.0, eps=1e-12, lam=1e-3,
             elif kernel_type == 'Matern':
                 K_m = K_matern(X1=X_train, X2=X_train, M_=M_rfm, gamma_=gamma, var_=output_scale, numpy_out=True)
 
-            # check K_m is SPD
-            eigs_Km = np.linalg.eigvalsh(K_m)
-            if np.min(eigs_Km) <= 1e-6:
+            # Compute alpha (project to SPD only if Cholesky fails)
+            try:
+                L = np.linalg.cholesky(K_m + lam*I_n + 1e-6*I_n)
+            except np.linalg.LinAlgError:
                 K_m = project_to_spd(K_m, eps=1e-6)
-                # ensure symmetry
                 K_m = (K_m + K_m.T) / 2
+                L = np.linalg.cholesky(K_m + lam*I_n + 1e-6*I_n)
 
-            # Compute alpha
-            L = np.linalg.cholesky(K_m + lam*I_n + 1e-6*I_n) # add small jitter for numerical stability
             w = np.linalg.solve(L, y_train)
             alpha = np.linalg.solve(L.T, w) # alpha = (K_m + lam*I)^-1 * y_train, shape (n,)            
 
@@ -491,13 +491,13 @@ def train_rfm(T, X_train, y_train, K_true=None, gamma=1.0, eps=1e-12, lam=1e-3,
                 a_ = np.append(a_, np.trace(target_kernel @ K_rfm))
                 list_kernels = np.append(list_kernels, [K_rfm], axis=0)
 
-            # check K_rfm is SPD
-            eigs_Krfm = np.linalg.eigvalsh(K_rfm)
-            if np.min(eigs_Krfm) <= 1e-6:
+            try:
+                L = np.linalg.cholesky(K_rfm + lam*I_n + 1e-4*I_n)
+            except np.linalg.LinAlgError:
                 K_rfm = project_to_spd(K_rfm, eps=1e-6)
-                # ensure symmetry
                 K_rfm = (K_rfm + K_rfm.T) / 2
-            L = np.linalg.cholesky(K_rfm + lam*I_n + 1e-4*I_n) # add small jitter for numerical stability
+                L = np.linalg.cholesky(K_rfm + lam*I_n + 1e-4*I_n)
+                
             w = np.linalg.solve(L, y_train)
             alpha = np.linalg.solve(L.T, w) # shape (n,)
             y_rfm = K_rfm @ alpha
@@ -607,18 +607,16 @@ def train_rfm(T, X_train, y_train, K_true=None, gamma=1.0, eps=1e-12, lam=1e-3,
 
             # compute the final kernel as convex combination
             K_rfm = np.zeros_like(list_kernels[0])
-            
+
             for i in range(num_kernels):
                 K_rfm += mu_star[i] * list_kernels[i]
 
-        # check K_rfm is SPD
-        eigs_Krfm = np.linalg.eigvalsh(K_rfm)
-        if np.min(eigs_Krfm) <= 1e-6:
+        try:
+            L = np.linalg.cholesky(K_rfm + lam*I_n + 1e-4*I_n)
+        except np.linalg.LinAlgError:
             K_rfm = project_to_spd(K_rfm, eps=1e-6)
-            # ensure symmetry
             K_rfm = (K_rfm + K_rfm.T) / 2
-
-        L = np.linalg.cholesky(K_rfm + lam*I_n + 1e-4*I_n) # add small jitter for numerical stability
+            L = np.linalg.cholesky(K_rfm + lam*I_n + 1e-4*I_n)
         w = np.linalg.solve(L, y_train)
         alpha = np.linalg.solve(L.T, w) # shape (n,)
         y_rfm = K_rfm @ alpha
@@ -737,9 +735,8 @@ class MahalanobisLaplaceKernel_ARD(gpytorch.kernels.Kernel):
             x1s = x1 * self.w; x2s = x2 * self.w
         if diag:
             return x1s.new_ones(x1s.shape[-2])   # return 1 on the diagonal 
-        # compute pairwise L2 distances
-        diff = x1s.unsqueeze(-2) - x2s.unsqueeze(-3)    # [n1, n2, d]
-        r = torch.linalg.vector_norm(diff, dim=-1)      # [n1, n2], norm L2 
+        # compute pairwise L2 distances, memory O(n1*n2)
+        r = self.covar_dist(x1s, x2s, square_dist=False, **params)  # [n1, n2]
         ls = self.ls.to(x1.device)
         ls = torch.clamp(ls, min=x1.new_tensor(1e-2))
         return torch.exp(- r / ls)  # Mahalanobis Laplace kernel
