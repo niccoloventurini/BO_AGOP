@@ -1,8 +1,0 @@
-README.md
-setup.py
-src/BO_AGOP.egg-info/PKG-INFO
-src/BO_AGOP.egg-info/SOURCES.txt
-src/BO_AGOP.egg-info/dependency_links.txt
-src/BO_AGOP.egg-info/top_level.txt
-src/utils/__init__.py
-src/utils/synt_data.py
