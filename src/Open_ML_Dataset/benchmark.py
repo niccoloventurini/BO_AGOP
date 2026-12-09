@@ -1,0 +1,324 @@
+"""
+OpenML tabular regression benchmark for GP-RFM and GP-RFM-ARD-each-it.
+
+Follows the protocol of Gedon et al., "Uncertainty Estimation with Recursive Feature Machines" (UAI 2024),
+https://github.com/dgedon/rfm_uncertainty (MIT licence), so that our numbers can be compared with their
+Tables 1-2 / Appendix C.1 without re-running their baselines:
+
+- the 16 OpenML regression datasets of Grinsztajn et al. (2022);
+- train/test split 70/30 with sklearn's train_test_split(random_state=seed);
+- X and y standardised with StandardScaler fitted on the training set;
+- predictive mean and std (including observation noise) mapped back to the original scale of y;
+- RMSE, NLL (Gaussian), 95 % coverage error and 95 % interval length, same formulas as their utils.py.
+
+One JSON file is written per (dataset, model, kernel, gp_stage, seed); existing files are skipped, so an
+interrupted run can simply be restarted.
+
+Examples (from src/Open_ML_Dataset):
+    uv run python benchmark.py --datasets wine_quality --seeds 0 --max_train 1000          # CPU smoke test
+    uv run python benchmark.py --seeds 0-19                                                # everything
+    uv run python benchmark.py --datasets cpu_act pol --seeds 0-4 --gp_stage mle
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import platform
+import subprocess
+import time
+import traceback
+import warnings
+from pathlib import Path
+
+import numpy as np
+import torch
+import gpytorch
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+
+from utils import RFM, get_gpy_model
+
+warnings.filterwarnings("ignore", message="optimizer contains a parameter group with duplicate parameters")
+warnings.filterwarnings("ignore", category=gpytorch.utils.warnings.GPInputWarning)
+
+HERE = Path(__file__).resolve().parent
+
+# OpenML ids of the benchmark (same as data_tabular_benchmark.py in the paper's repository).
+DATASETS = {
+    "cpu_act": 44132,
+    "pol": 44133,
+    "elevators": 44134,
+    "isolet": 44135,
+    "wine_quality": 44136,
+    "Ailerons": 44137,
+    "houses": 44138,
+    "house_16H": 44139,
+    "Brazilian_houses": 44141,
+    "Bike_Sharing_Demand": 44142,
+    "house_sales": 44144,
+    "sulfur": 44145,
+    "MiamiHousing2016": 44147,
+    "superconduct": 44148,
+    "california": 44025,
+    "fifa": 44026,
+}
+
+# Our models: RFM options (see thesis, Sec. 4.1-4.2).
+MODELS = {
+    "GP-RFM": dict(ARD=False, each_iter=False),
+    "GP-RFM-ARD-each-it": dict(ARD=True, each_iter=True),
+}
+
+Z95 = 1.959963984540054  # standard normal quantile 0.975
+
+
+# ----------------------------------------------------------------------------------------------------------
+# Data
+# ----------------------------------------------------------------------------------------------------------
+def load_openml(name: str):
+    import openml
+
+    ds = openml.datasets.get_dataset(DATASETS[name], download_data=True, download_qualities=False,
+                                     download_features_meta_data=False)
+    X, y, _, _ = ds.get_data(dataset_format="dataframe", target=ds.default_target_attribute)
+    return X.to_numpy(dtype=np.float64), y.to_numpy(dtype=np.float64), ds.name
+
+
+def split_and_scale(X, y, seed, max_train=None, max_test=None):
+    """Paper protocol: 70/30 split with random_state=seed, scalers fitted on the training set."""
+    X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.3, random_state=seed)
+    rng = np.random.default_rng(seed)
+    if max_train is not None and len(y_tr) > max_train:  # only for quick tests
+        idx = rng.choice(len(y_tr), max_train, replace=False)
+        X_tr, y_tr = X_tr[idx], y_tr[idx]
+    if max_test is not None and len(y_te) > max_test:
+        idx = rng.choice(len(y_te), max_test, replace=False)
+        X_te, y_te = X_te[idx], y_te[idx]
+
+    x_scaler = StandardScaler().fit(X_tr)
+    y_scaler = StandardScaler().fit(y_tr.reshape(-1, 1))
+    X_tr, X_te = x_scaler.transform(X_tr), x_scaler.transform(X_te)
+    y_tr_s = y_scaler.transform(y_tr.reshape(-1, 1)).ravel()
+    return X_tr, y_tr_s, X_te, y_te, y_scaler
+
+
+# ----------------------------------------------------------------------------------------------------------
+# Metrics (original scale), same definitions as utils.py of Gedon et al.
+# ----------------------------------------------------------------------------------------------------------
+def compute_metrics(y_true, mean, std):
+    y_true, mean, std = (np.asarray(a, dtype=np.float64) for a in (y_true, mean, std))
+    rmse = np.sqrt(np.mean((mean - y_true) ** 2))
+    nll = np.mean(0.5 * np.log(2 * np.pi * std**2) + 0.5 * ((y_true - mean) / std) ** 2)
+    inside = (y_true > mean - Z95 * std) & (y_true < mean + Z95 * std)
+    return {
+        "RMSE": float(rmse),
+        "NLL": float(nll),
+        "CE": float(abs(inside.mean() - 0.95)),
+        "IL": float(np.mean(2 * Z95 * std)),
+        "coverage": float(inside.mean()),
+    }
+
+
+# ----------------------------------------------------------------------------------------------------------
+# Model
+# ----------------------------------------------------------------------------------------------------------
+def train_mle(model, likelihood, X, y, n_iter, lr, dtype, device):
+    """Optional second stage: keep M fixed, learn gamma/length-scale, output scale and noise by MLE
+    (Adam + cosine annealing, as for the GP baselines of Gedon et al.)."""
+    model.to(device=device, dtype=dtype)
+    likelihood.to(device=device, dtype=dtype)
+    if hasattr(model, "sqrt_M"):
+        model.sqrt_M = model.sqrt_M.to(device=device, dtype=dtype)
+    X = torch.as_tensor(X, dtype=dtype, device=device)
+    y = torch.as_tensor(y, dtype=dtype, device=device)
+    model.set_train_data(X, y, strict=False)
+
+    for name, p in model.named_parameters():
+        p.requires_grad = "raw_tril" not in name  # the metric M itself stays fixed
+    for p in likelihood.parameters():
+        p.requires_grad = True
+    params = {id(p): p for p in list(model.parameters()) + list(likelihood.parameters()) if p.requires_grad}
+
+    model.train(); likelihood.train()
+    opt = torch.optim.Adam(params.values(), lr=lr)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=n_iter, eta_min=1e-7)
+    mll = gpytorch.mlls.ExactMarginalLogLikelihood(likelihood, model)
+    for _ in range(n_iter):
+        opt.zero_grad()
+        loss = -mll(model(X), y)
+        loss.backward()
+        opt.step()
+        sched.step()
+    model.eval(); likelihood.eval()
+    return float(loss.item())
+
+
+@torch.no_grad()
+def predict(model, likelihood, X, dtype, device, batch=2048):
+    model.to(device=device, dtype=dtype)
+    likelihood.to(device=device, dtype=dtype)
+    if hasattr(model, "sqrt_M"):
+        model.sqrt_M = model.sqrt_M.to(device=device, dtype=dtype)
+    model.eval(); likelihood.eval()
+    means, stds = [], []
+    for i in range(0, len(X), batch):
+        xb = torch.as_tensor(X[i:i + batch], dtype=dtype, device=device)
+        pred = likelihood(model(xb))  # predictive distribution of y (includes noise)
+        means.append(pred.mean.cpu().numpy())
+        stds.append(pred.stddev.cpu().numpy())
+    return np.concatenate(means), np.concatenate(stds)
+
+
+def kernel_hparams(model, likelihood):
+    out = {"noise": float(likelihood.noise.detach().cpu().item())}
+    ck = model.covar_module
+    if hasattr(ck, "outputscale"):
+        out["outputscale"] = float(ck.outputscale.detach().cpu().item())
+    base = getattr(ck, "base_kernel", None)
+    if base is not None and hasattr(base, "gamma"):
+        out["gamma"] = float(base.gamma.detach().cpu().item())
+    if base is not None and getattr(base, "lengthscale", None) is not None:
+        out["lengthscale"] = float(base.lengthscale.detach().cpu().mean().item())
+    return out
+
+
+def run_one(name, X, y, seed, model_name, args, device, dtype):
+    X_tr, y_tr, X_te, y_te, y_scaler = split_and_scale(X, y, seed, args.max_train, args.max_test)
+    np.random.seed(seed); torch.manual_seed(seed)
+    t0 = time.perf_counter()
+
+    # 1) metric M via RFM / AGOP (numpy, float64)
+    rfm = RFM(X_train=X_tr, y_train=y_tr, T=args.rfm_iters, norm_control=False, gamma=1.0, eps=1e-3,
+              lam=args.lam, kernel_type=args.kernel, **MODELS[model_name])
+    rfm.fit(trace_norm=True)
+    t1 = time.perf_counter()
+
+    # 2) GP with fixed M (thesis: gamma and output scale frozen, noise learned)
+    model, likelihood = get_gpy_model(Xtr=X_tr, ytr=y_tr, M_=rfm.M_rfm, gamma_=float(rfm.gamma), var_=1.0,
+                                      no_noise=False, kernel_type=args.kernel, trace_norm=True,
+                                      it=args.gp_iters)
+    final_loss = None
+    if args.gp_stage == "mle":
+        final_loss = train_mle(model, likelihood, X_tr, y_tr, args.mle_iters, args.mle_lr, dtype, device)
+    t2 = time.perf_counter()
+
+    # 3) prediction, back to the original scale of y
+    mean_s, std_s = predict(model, likelihood, X_te, dtype, device)
+    mean = y_scaler.inverse_transform(mean_s.reshape(-1, 1)).ravel()
+    std = std_s * y_scaler.scale_[0]
+    t3 = time.perf_counter()
+
+    eig = np.linalg.eigvalsh(np.asarray(rfm.M_rfm, dtype=np.float64))
+    return {
+        "metrics": compute_metrics(y_te, mean, std),
+        "time": {"rfm": t1 - t0, "gp": t2 - t1, "predict": t3 - t2, "total": t3 - t0},
+        "n_train": int(len(y_tr)), "n_test": int(len(y_te)), "d": int(X_tr.shape[1]),
+        "rfm_gamma": float(rfm.gamma),
+        "M_eigenvalues": eig[::-1].tolist(),
+        "M_effective_rank": float(eig.sum() ** 2 / (eig**2).sum()),
+        "kernel_hparams": kernel_hparams(model, likelihood),
+        "final_mll_loss": final_loss,
+    }
+
+
+# ----------------------------------------------------------------------------------------------------------
+# CLI
+# ----------------------------------------------------------------------------------------------------------
+def parse_seeds(s: str):
+    seeds = []
+    for part in s.split(","):
+        if "-" in part:
+            a, b = part.split("-")
+            seeds += list(range(int(a), int(b) + 1))
+        else:
+            seeds.append(int(part))
+    return seeds
+
+
+def git_commit():
+    try:
+        return subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], cwd=HERE,
+                                       stderr=subprocess.DEVNULL, text=True).strip()
+    except Exception:
+        return None
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--datasets", nargs="+", default=["all"], help=f"'all' or any of: {' '.join(DATASETS)}")
+    p.add_argument("--seeds", default="0", help="e.g. '0-19' or '0,3,7'")
+    p.add_argument("--models", nargs="+", default=list(MODELS), choices=list(MODELS))
+    p.add_argument("--kernel", default="MahalanobisLaplace", choices=["MahalanobisLaplace", "LaplaceSquared", "Matern"])
+    p.add_argument("--gp_stage", default="thesis", choices=["thesis", "mle"],
+                   help="thesis: get_gpy_model as in the thesis (gamma, output scale frozen); "
+                        "mle: additionally learn gamma/length-scale, output scale and noise with M fixed")
+    p.add_argument("--rfm_iters", type=int, default=3)
+    p.add_argument("--lam", type=float, default=1e-3, help="ridge of the RFM kernel solves")
+    p.add_argument("--gp_iters", type=int, default=75, help="noise-fitting iterations in get_gpy_model")
+    p.add_argument("--mle_iters", type=int, default=250)
+    p.add_argument("--mle_lr", type=float, default=0.01)
+    p.add_argument("--dtype", default="float64", choices=["float32", "float64"],
+                   help="dtype of the MLE stage and of the prediction (float32 on consumer GPUs)")
+    p.add_argument("--exact", action="store_true",
+                   help="force Cholesky in GPyTorch for any n (default: GPyTorch's CG for n > 800, as in the paper)")
+    p.add_argument("--max_train", type=int, default=None, help="subsample the training set (quick tests only)")
+    p.add_argument("--max_test", type=int, default=None, help="subsample the test set (quick tests only)")
+    p.add_argument("--out_dir", default=str(HERE / "results"))
+    p.add_argument("--cache_dir", default=None, help="OpenML cache directory (default: ~/.openml)")
+    p.add_argument("--overwrite", action="store_true")
+    args = p.parse_args()
+
+    if args.cache_dir:
+        import openml
+        openml.config.set_root_cache_directory(args.cache_dir)
+
+    names = list(DATASETS) if args.datasets == ["all"] else args.datasets
+    unknown = set(names) - set(DATASETS)
+    if unknown:
+        p.error(f"unknown datasets: {sorted(unknown)}")
+    seeds = parse_seeds(args.seeds)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = torch.float64 if args.dtype == "float64" else torch.float32
+    out_dir = Path(args.out_dir)
+    tag = "" if (args.max_train is None and args.max_test is None) else f"_sub{args.max_train}-{args.max_test}"
+    print(f"device={device}  datasets={len(names)}  seeds={seeds}  models={args.models}  "
+          f"kernel={args.kernel}  gp_stage={args.gp_stage}", flush=True)
+
+    env = {"torch": torch.__version__, "gpytorch": gpytorch.__version__, "python": platform.python_version(),
+           "device": str(device), "gpu": torch.cuda.get_device_name(0) if device.type == "cuda" else None,
+           "git_commit": git_commit()}
+
+    with gpytorch.settings.max_cholesky_size(10**9 if args.exact else 800):
+        for name in names:
+            todo = [(s, m) for s in seeds for m in args.models
+                    if args.overwrite or not (out_dir / name / f"{m}_{args.kernel}_{args.gp_stage}{tag}_seed{s}.json").exists()]
+            if not todo:
+                print(f"[{name}] all runs already done", flush=True)
+                continue
+            X, y, openml_name = load_openml(name)
+            print(f"[{name}] n={len(y)} d={X.shape[1]}  runs to do: {len(todo)}", flush=True)
+            for seed, model_name in todo:
+                fname = out_dir / name / f"{model_name}_{args.kernel}_{args.gp_stage}{tag}_seed{seed}.json"
+                fname.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    res = run_one(name, X, y, seed, model_name, args, device, dtype)
+                except Exception:
+                    err = out_dir / "errors" / (fname.stem + f"_{name}.txt")
+                    err.parent.mkdir(parents=True, exist_ok=True)
+                    err.write_text(traceback.format_exc())
+                    print(f"  {model_name:20s} seed={seed:2d}  FAILED (see {err})", flush=True)
+                    continue
+                res.update({"dataset": name, "openml_id": DATASETS[name], "openml_name": openml_name,
+                            "model": model_name, "kernel": args.kernel, "gp_stage": args.gp_stage, "seed": seed,
+                            "subsampled": bool(tag), "config": vars(args), "env": env})
+                fname.write_text(json.dumps(res, indent=1))
+                m = res["metrics"]
+                print(f"  {model_name:20s} seed={seed:2d}  RMSE={m['RMSE']:.4g}  NLL={m['NLL']:.4f}  "
+                      f"CE={m['CE']:.4f}  IL={m['IL']:.4g}  time={res['time']['total']:.1f}s", flush=True)
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
+
+
+if __name__ == "__main__":
+    main()
