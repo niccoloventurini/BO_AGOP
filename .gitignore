@@ -9,6 +9,5 @@ src/BO/Data
 src/latex_img
 src/first_generation_and_training
 src/increasing_datapoints
-src/Open_ML_Dataset
 .venv/
 *.egg-info/
