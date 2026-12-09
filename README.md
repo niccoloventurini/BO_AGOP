@@ -137,6 +137,9 @@ uv run python aggregate.py                                                      
 - `aggregate.py` writes `results/summary.csv`, `results/ranks.csv` (average rank per method) and
   `results/table_{nll,rmse,ce,il}.tex`, with the paper's values (`paper_results.csv`, from Appendix C.1,
   Tables 4–19) next to ours. Runs on subsampled data are ignored unless `--include_subsampled` is given.
+- The RFM step runs by default with the PyTorch port `src/utils/rfm_torch.py` (GPU if available,
+  `--rfm_dtype float64`), which reproduces the numpy reference `RFM_class.py` up to round-off
+  (`uv run python src/test_rfm_torch.py`); `--rfm_backend numpy` uses the reference implementation.
 - Datasets are downloaded from OpenML on first use and cached in `~/.openml` (`--cache_dir` to change it).
 
 ## References

@@ -38,6 +38,7 @@ from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
 
 from utils import RFM, get_gpy_model
+from utils.rfm_torch import RFMTorch
 
 warnings.filterwarnings("ignore", message="optimizer contains a parameter group with duplicate parameters")
 warnings.filterwarnings("ignore", category=gpytorch.utils.warnings.GPInputWarning)
@@ -188,9 +189,14 @@ def run_one(name, X, y, seed, model_name, args, device, dtype):
     np.random.seed(seed); torch.manual_seed(seed)
     t0 = time.perf_counter()
 
-    # 1) metric M via RFM / AGOP (numpy, float64)
-    rfm = RFM(X_train=X_tr, y_train=y_tr, T=args.rfm_iters, norm_control=False, gamma=1.0, eps=1e-3,
-              lam=args.lam, kernel_type=args.kernel, **MODELS[model_name])
+    # 1) metric M via RFM / AGOP: numpy reference (CPU) or torch port (CPU/GPU, same results in float64)
+    rfm_kw = dict(X_train=X_tr, y_train=y_tr, T=args.rfm_iters, gamma=1.0, lam=args.lam, kernel_type=args.kernel,
+                  **MODELS[model_name])
+    if args.rfm_backend == "numpy":
+        rfm = RFM(norm_control=False, eps=1e-3, **rfm_kw)
+    else:
+        rfm = RFMTorch(dtype=torch.float64 if args.rfm_dtype == "float64" else torch.float32, device=device,
+                       **rfm_kw)
     rfm.fit(trace_norm=True)
     t1 = time.perf_counter()
 
@@ -255,6 +261,9 @@ def main():
                         "mle: additionally learn gamma/length-scale, output scale and noise with M fixed")
     p.add_argument("--rfm_iters", type=int, default=3)
     p.add_argument("--lam", type=float, default=1e-3, help="ridge of the RFM kernel solves")
+    p.add_argument("--rfm_backend", default="torch", choices=["torch", "numpy"],
+                   help="torch: utils/rfm_torch.py (GPU if available); numpy: utils/RFM_class.py (thesis reference)")
+    p.add_argument("--rfm_dtype", default="float64", choices=["float32", "float64"], help="dtype of the torch RFM")
     p.add_argument("--gp_iters", type=int, default=75, help="noise-fitting iterations in get_gpy_model")
     p.add_argument("--mle_iters", type=int, default=250)
     p.add_argument("--mle_lr", type=float, default=0.01)
@@ -283,7 +292,7 @@ def main():
     out_dir = Path(args.out_dir)
     tag = "" if (args.max_train is None and args.max_test is None) else f"_sub{args.max_train}-{args.max_test}"
     print(f"device={device}  datasets={len(names)}  seeds={seeds}  models={args.models}  "
-          f"kernel={args.kernel}  gp_stage={args.gp_stage}", flush=True)
+          f"kernel={args.kernel}  gp_stage={args.gp_stage}  rfm={args.rfm_backend}/{args.rfm_dtype}", flush=True)
 
     env = {"torch": torch.__version__, "gpytorch": gpytorch.__version__, "python": platform.python_version(),
            "device": str(device), "gpu": torch.cuda.get_device_name(0) if device.type == "cuda" else None,
