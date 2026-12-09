@@ -11,3 +11,6 @@ src/first_generation_and_training
 src/increasing_datapoints
 .venv/
 *.egg-info/
+src/Open_ML_Dataset/logs/
+src/Open_ML_Dataset/results/**/*.npz
+src/Open_ML_Dataset/results/errors/

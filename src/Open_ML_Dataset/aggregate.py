@@ -12,6 +12,8 @@ Notes
   with the NLL and interval lengths, so it is used here.
 - Like the paper (Appendix A.3), runs with |z-score| >= 3.5 within (dataset, method, metric) are removed.
 - Runs on subsampled data (--max_train/--max_test) are ignored unless --include_subsampled is given.
+- duplicates.csv: our NLL / RMSE on the test points with and without an exact duplicate in the training set
+  (some datasets, e.g. wine_quality, contain many repeated rows).
 
 Usage (from src/Open_ML_Dataset):  uv run python aggregate.py
 """
@@ -53,6 +55,24 @@ def load_ours(results_dir: Path, include_subsampled: bool):
             rows.append({"dataset": r["dataset"], "method": method_label(r), "seed": r["seed"],
                          "metric": m, "value": r["metrics"][m]})
     return pd.DataFrame(rows)
+
+
+def load_duplicate_split(results_dir: Path, include_subsampled: bool):
+    rows = []
+    for f in sorted(results_dir.glob("*/*.json")):
+        r = json.loads(f.read_text())
+        if (r.get("subsampled") and not include_subsampled) or "metrics_by_duplicate" not in r:
+            continue
+        row = {"dataset": r["dataset"], "method": method_label(r), "seed": r["seed"],
+               "frac_dup": r["fraction_test_with_duplicate"], "NLL": r["metrics"]["NLL"]}
+        for key, short in (("with_duplicate", "dup"), ("without_duplicate", "no_dup")):
+            m = r["metrics_by_duplicate"][key]
+            row[f"NLL_{short}"] = m["NLL"] if m else np.nan
+            row[f"RMSE_{short}"] = m["RMSE"] if m else np.nan
+        rows.append(row)
+    if not rows:
+        return None
+    return pd.DataFrame(rows).groupby(["dataset", "method"]).mean(numeric_only=True).drop(columns="seed")
 
 
 def remove_outliers(df, z=3.5):
@@ -160,6 +180,13 @@ def main():
                 row[om] = f"{p[om]:.4g} (#{int(r[om])}, n={n})" if np.isfinite(p[om]) else "--"
             rows.append(row)
         print(pd.DataFrame(rows).to_string(index=False))
+    dup = load_duplicate_split(results_dir, args.include_subsampled)
+    if dup is not None:
+        dup.to_csv(out_dir / "duplicates.csv")
+        best = paper[(paper.metric == "NLL")].groupby("dataset")["mean"].min().rename("paper best NLL")
+        dup = dup.join(best, on="dataset")
+        print("\n=== our NLL on test points with / without an exact duplicate in the training set (mean over seeds) ===")
+        print(dup.round(4).to_string())
     print("\n=== average rank over datasets ===")
     print(ranks.round(2).sort_values("NLL").to_string())
     print(f"\nwritten: {out_dir / 'summary.csv'}, {out_dir / 'ranks.csv'}, {out_dir}/table_*.tex")

@@ -12,7 +12,9 @@ Tables 1-2 / Appendix C.1 without re-running their baselines:
 - RMSE, NLL (Gaussian), 95 % coverage error and 95 % interval length, same formulas as their utils.py.
 
 One JSON file is written per (dataset, model, kernel, gp_stage, seed); existing files are skipped, so an
-interrupted run can simply be restarted.
+interrupted run can simply be restarted. The JSON also contains the metrics computed separately on the test points
+that have / do not have an exact duplicate (identical features) in the training set. With --save_predictions the
+per-point predictions are saved next to the JSON (.npz). The console output is also written to logs/.
 
 Examples (from src/Open_ML_Dataset):
     uv run python benchmark.py --datasets wine_quality --seeds 0 --max_train 1000          # CPU smoke test
@@ -23,7 +25,9 @@ Examples (from src/Open_ML_Dataset):
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
+import sys
 import platform
 import subprocess
 import time
@@ -97,11 +101,15 @@ def split_and_scale(X, y, seed, max_train=None, max_test=None):
         idx = rng.choice(len(y_te), max_test, replace=False)
         X_te, y_te = X_te[idx], y_te[idx]
 
+    # test points whose features appear identically in the training set (raw features, before scaling)
+    train_rows = {row.tobytes() for row in np.ascontiguousarray(X_tr)}
+    dup = np.array([row.tobytes() in train_rows for row in np.ascontiguousarray(X_te)], dtype=bool)
+
     x_scaler = StandardScaler().fit(X_tr)
     y_scaler = StandardScaler().fit(y_tr.reshape(-1, 1))
     X_tr, X_te = x_scaler.transform(X_tr), x_scaler.transform(X_te)
     y_tr_s = y_scaler.transform(y_tr.reshape(-1, 1)).ravel()
-    return X_tr, y_tr_s, X_te, y_te, y_scaler
+    return X_tr, y_tr_s, X_te, y_te, y_scaler, dup
 
 
 # ----------------------------------------------------------------------------------------------------------
@@ -185,7 +193,7 @@ def kernel_hparams(model, likelihood):
 
 
 def run_one(name, X, y, seed, model_name, args, device, dtype):
-    X_tr, y_tr, X_te, y_te, y_scaler = split_and_scale(X, y, seed, args.max_train, args.max_test)
+    X_tr, y_tr, X_te, y_te, y_scaler, dup = split_and_scale(X, y, seed, args.max_train, args.max_test)
     np.random.seed(seed); torch.manual_seed(seed)
     t0 = time.perf_counter()
 
@@ -216,8 +224,14 @@ def run_one(name, X, y, seed, model_name, args, device, dtype):
     t3 = time.perf_counter()
 
     eig = np.linalg.eigvalsh(np.asarray(rfm.M_rfm, dtype=np.float64))
+    by_dup = {}
+    for key, mask in (("with_duplicate", dup), ("without_duplicate", ~dup)):
+        by_dup[key] = {**compute_metrics(y_te[mask], mean[mask], std[mask]), "n": int(mask.sum())} if mask.any() else None
+    predictions = {"y_true": y_te, "mean": mean, "std": std, "duplicate_in_train": dup}
     return {
         "metrics": compute_metrics(y_te, mean, std),
+        "metrics_by_duplicate": by_dup,
+        "fraction_test_with_duplicate": float(dup.mean()),
         "time": {"rfm": t1 - t0, "gp": t2 - t1, "predict": t3 - t2, "total": t3 - t0},
         "n_train": int(len(y_tr)), "n_test": int(len(y_te)), "d": int(X_tr.shape[1]),
         "rfm_gamma": float(rfm.gamma),
@@ -225,12 +239,29 @@ def run_one(name, X, y, seed, model_name, args, device, dtype):
         "M_effective_rank": float(eig.sum() ** 2 / (eig**2).sum()),
         "kernel_hparams": kernel_hparams(model, likelihood),
         "final_mll_loss": final_loss,
-    }
+    }, predictions
 
 
 # ----------------------------------------------------------------------------------------------------------
 # CLI
 # ----------------------------------------------------------------------------------------------------------
+class Tee:
+    """Write everything printed to the console also to a log file."""
+
+    def __init__(self, path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.file = open(path, "a", buffering=1)
+        self.stdout = sys.stdout
+
+    def write(self, text):
+        self.stdout.write(text)
+        self.file.write(text)
+
+    def flush(self):
+        self.stdout.flush()
+        self.file.flush()
+
+
 def parse_seeds(s: str):
     seeds = []
     for part in s.split(","):
@@ -274,6 +305,9 @@ def main():
     p.add_argument("--max_train", type=int, default=None, help="subsample the training set (quick tests only)")
     p.add_argument("--max_test", type=int, default=None, help="subsample the test set (quick tests only)")
     p.add_argument("--out_dir", default=str(HERE / "results"))
+    p.add_argument("--log_dir", default=str(HERE / "logs"), help="console output is also written here")
+    p.add_argument("--save_predictions", action="store_true",
+                   help="save per-point test predictions (y_true, mean, std, duplicate flag) as .npz next to the JSON")
     p.add_argument("--cache_dir", default=None, help="OpenML cache directory (default: ~/.openml)")
     p.add_argument("--overwrite", action="store_true")
     args = p.parse_args()
@@ -290,6 +324,9 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = torch.float64 if args.dtype == "float64" else torch.float32
     out_dir = Path(args.out_dir)
+    stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    sys.stdout = Tee(Path(args.log_dir) / f"benchmark_{stamp}.txt")
+    print("command: " + " ".join(sys.argv), flush=True)
     tag = "" if (args.max_train is None and args.max_test is None) else f"_sub{args.max_train}-{args.max_test}"
     print(f"device={device}  datasets={len(names)}  seeds={seeds}  models={args.models}  "
           f"kernel={args.kernel}  gp_stage={args.gp_stage}  rfm={args.rfm_backend}/{args.rfm_dtype}", flush=True)
@@ -311,7 +348,7 @@ def main():
                 fname = out_dir / name / f"{model_name}_{args.kernel}_{args.gp_stage}{tag}_seed{seed}.json"
                 fname.parent.mkdir(parents=True, exist_ok=True)
                 try:
-                    res = run_one(name, X, y, seed, model_name, args, device, dtype)
+                    res, preds = run_one(name, X, y, seed, model_name, args, device, dtype)
                 except Exception:
                     err = out_dir / "errors" / (fname.stem + f"_{name}.txt")
                     err.parent.mkdir(parents=True, exist_ok=True)
@@ -322,9 +359,13 @@ def main():
                             "model": model_name, "kernel": args.kernel, "gp_stage": args.gp_stage, "seed": seed,
                             "subsampled": bool(tag), "config": vars(args), "env": env})
                 fname.write_text(json.dumps(res, indent=1))
-                m = res["metrics"]
+                if args.save_predictions:
+                    np.savez_compressed(fname.with_suffix(".npz"), **preds)
+                m, nd = res["metrics"], res["metrics_by_duplicate"]["without_duplicate"]
+                nll_nd = f"{nd['NLL']:.4f}" if nd else "--"
                 print(f"  {model_name:20s} seed={seed:2d}  RMSE={m['RMSE']:.4g}  NLL={m['NLL']:.4f}  "
-                      f"CE={m['CE']:.4f}  IL={m['IL']:.4g}  time={res['time']['total']:.1f}s", flush=True)
+                      f"CE={m['CE']:.4f}  IL={m['IL']:.4g}  | dup={res['fraction_test_with_duplicate']:.0%} "
+                      f"NLL(no dup)={nll_nd}  time={res['time']['total']:.1f}s", flush=True)
                 if device.type == "cuda":
                     torch.cuda.empty_cache()
 
