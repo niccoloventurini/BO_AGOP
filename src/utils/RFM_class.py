@@ -684,7 +684,7 @@ class MahalanobisLaplaceKernel_ARD(gpytorch.kernels.Kernel):
         metric_matrix(): Returns M = diag(w^2) as diagonal matrix.
     """
     is_stationary = True
-    def __init__(self, input_dim, trace_norm=True, isotropic=False, **kwargs):
+    def __init__(self, input_dim, trace_norm=True, isotropic=False, ls_bounds=(0.05, 5.0), **kwargs):
         super().__init__()
         self.input_dim = input_dim
         # w > 0 so M = diag(w^2), w = 1/ell
@@ -696,7 +696,7 @@ class MahalanobisLaplaceKernel_ARD(gpytorch.kernels.Kernel):
         # initialize ls, ls > 0, ls corresponds to 1/gamma in RFM
         self.register_parameter("raw_ls", torch.nn.Parameter(torch.tensor(1.0, dtype=torch.float32)))
         # self.register_constraint("raw_ls", Positive())
-        self.register_constraint("raw_ls", Interval(0.05, 5.0))
+        self.register_constraint("raw_ls", Interval(*ls_bounds))  # default [0.05, 5] as in the thesis
         self.trace_norm = trace_norm
 
     @property
@@ -773,7 +773,8 @@ class ExactGP(gpytorch.models.ExactGP):
         )
     
 
-def train_gp_ARD(T, X_train, y_train, X_test=None, y_test=None, M_hat=None, trace_norm=True, isotropic=False, lr=0.001):
+def train_gp_ARD(T, X_train, y_train, X_test=None, y_test=None, M_hat=None, trace_norm=True, isotropic=False, lr=0.001,
+                 ls_bounds=(0.05, 5.0)):
     """
     Train GP with Mahalanobis Laplace Kernel and ARD.
     
@@ -837,7 +838,7 @@ def train_gp_ARD(T, X_train, y_train, X_test=None, y_test=None, M_hat=None, trac
     Z = X_train @ U # rotated inputs
 
     likelihood = gpytorch.likelihoods.GaussianLikelihood().to(device) # define Gaussian likelihood
-    kernel = MahalanobisLaplaceKernel_ARD(input_dim=Z.shape[1],trace_norm=trace_norm, isotropic=isotropic).to(device) # define kernel with learnable metric matrix M, initialize with full_metric=False so diagonal (ARD)
+    kernel = MahalanobisLaplaceKernel_ARD(input_dim=Z.shape[1],trace_norm=trace_norm, isotropic=isotropic, ls_bounds=ls_bounds).to(device) # define kernel with learnable metric matrix M, initialize with full_metric=False so diagonal (ARD)
     with torch.no_grad():
         # initialize  w0 = sqrt(v) = 1/ell0
         if not isotropic:

@@ -214,12 +214,13 @@ def run_one(name, X, y, seed, model_name, args, device, dtype):
     rfm_kw = dict(X_train=X_tr, y_train=y_tr, T=args.rfm_iters, gamma=1.0, lam=args.lam, kernel_type=args.kernel,
                   **MODELS[model_name])
     if args.rfm_backend == "numpy":
-        if (args.ard_lr, args.ard_iters) != (0.001, 100):
-            raise ValueError("--ard_lr / --ard_iters are only supported with --rfm_backend torch")
+        if (args.ard_lr, args.ard_iters, args.spd_floor, args.rfm_gamma, args.ard_ls_max) != (0.001, 100, "absolute", "fixed", 5.0):
+            raise ValueError("--ard_lr/--ard_iters/--spd_floor/--rfm_gamma/--ard_ls_max need --rfm_backend torch")
         rfm = RFM(norm_control=False, eps=1e-3, **rfm_kw)
     else:
         rfm = RFMTorch(dtype=torch.float64 if args.rfm_dtype == "float64" else torch.float32, device=device,
-                       ard_iters=args.ard_iters, ard_lr=args.ard_lr, **rfm_kw)
+                       ard_iters=args.ard_iters, ard_lr=args.ard_lr, spd_floor=args.spd_floor,
+                       gamma_mode=args.rfm_gamma, ard_ls_bounds=(0.05, args.ard_ls_max), **rfm_kw)
     rfm.fit(trace_norm=True)
     free_gpu_memory()
     t1 = time.perf_counter()
@@ -255,6 +256,7 @@ def run_one(name, X, y, seed, model_name, args, device, dtype):
         "n_train": int(len(y_tr)), "n_test": int(len(y_te)), "d": int(X_tr.shape[1]),
         "rfm_gamma": float(rfm.gamma),
         "rfm_output_scale": float(rfm.output_scale),
+        "rfm_diagnostics": getattr(rfm, "diagnostics", None),
         "M_eigenvalues": eig[::-1].tolist(),
         "M_effective_rank": float(eig.sum() ** 2 / (eig**2).sum()),
         "kernel_hparams": kernel_hparams(model, likelihood),
@@ -317,6 +319,11 @@ def main():
     p.add_argument("--rfm_dtype", default="float64", choices=["float32", "float64"], help="dtype of the torch RFM")
     p.add_argument("--ard_lr", type=float, default=0.001, help="Adam learning rate of the ARD step (train_gp_ARD)")
     p.add_argument("--ard_iters", type=int, default=100, help="max Adam steps of the ARD step (early stopping, patience 30)")
+    p.add_argument("--spd_floor", default="absolute", choices=["absolute", "relative"],
+                   help="SPD safeguard after the AGOP: absolute thresholds (thesis) or relative to the largest eigenvalue")
+    p.add_argument("--rfm_gamma", default="fixed", choices=["fixed", "median"],
+                   help="bandwidth during the RFM iterations: fixed gamma = 1 (thesis) or median heuristic under M")
+    p.add_argument("--ard_ls_max", type=float, default=5.0, help="upper bound of the ARD length-scale (thesis: 5)")
     p.add_argument("--tag", default="", help="label appended to file names and method names (e.g. 'ardlr0.01')")
     p.add_argument("--gp_iters", type=int, default=75, help="noise-fitting iterations in get_gpy_model")
     p.add_argument("--mle_iters", type=int, default=250)
@@ -354,7 +361,8 @@ def main():
         + (f"_{args.tag}" if args.tag else "")
     print(f"device={device}  datasets={len(names)}  seeds={seeds}  models={args.models}  "
           f"kernel={args.kernel}  gp_stage={args.gp_stage}  rfm={args.rfm_backend}/{args.rfm_dtype}  "
-          f"ard_lr={args.ard_lr}  ard_iters={args.ard_iters}  tag={args.tag!r}", flush=True)
+          f"ard_lr={args.ard_lr}  ard_iters={args.ard_iters}  spd_floor={args.spd_floor}  rfm_gamma={args.rfm_gamma}  "
+          f"ard_ls_max={args.ard_ls_max}  tag={args.tag!r}", flush=True)
 
     env = {"torch": torch.__version__, "gpytorch": gpytorch.__version__, "python": platform.python_version(),
            "device": str(device), "gpu": torch.cuda.get_device_name(0) if device.type == "cuda" else None,
