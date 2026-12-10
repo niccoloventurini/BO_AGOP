@@ -12,5 +12,7 @@ src/increasing_datapoints
 .venv/
 *.egg-info/
 src/Open_ML_Dataset/logs/
-src/Open_ML_Dataset/results/**/*.npz
-src/Open_ML_Dataset/results/errors/
+# src/Open_ML_Dataset/results/**/*.npz
+# src/Open_ML_Dataset/results/errors/
+src/Open_ML_Dataset/results/
+src/Open_ML_Dataset/results_ardlr/
