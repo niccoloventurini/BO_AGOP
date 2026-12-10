@@ -62,31 +62,45 @@ def _safe_metric(M):
     return M
 
 
+def _laplace_from_dist_(r, gamma, var, squared):
+    """In place: r <- var * exp(-gamma * r) (r**2 if squared); same floating-point operations as before."""
+    if squared:
+        r.square_()
+    r.mul_(-gamma).exp_()
+    if var != 1.0:
+        r.mul_(var)
+    return r
+
+
 def kernel_matrix(X1, X2, M, gamma, var, kernel_type):
-    """Kernel of RFM_class (K_mah / K_matern) for given metric M."""
+    """Kernel of RFM_class (K_mah / K_matern) for given metric M. Memory: at most two n1 x n2 arrays."""
     if kernel_type in ("MahalanobisLaplace", "LaplaceSquared"):
         r = mahalanobis_dist(X1, X2, _safe_metric(M))
-        if kernel_type == "LaplaceSquared":
-            r = r * r
-        return var * torch.exp(-gamma * r)
+        return _laplace_from_dist_(r, gamma, var, kernel_type == "LaplaceSquared")
     if kernel_type == "Matern":  # K_matern: GPyTorch Matern-3/2 on x @ sqrt(M), length-scale 1
         w, V = torch.linalg.eigh(0.5 * (M + M.T))
         sqrt_M = (V * w.clamp_min(1e-8).sqrt()) @ V.T
-        r = torch.cdist(X1 @ sqrt_M.T, X2 @ sqrt_M.T, compute_mode=_CDIST_MODE)
-        s = math.sqrt(3.0) * r
-        return var * (1.0 + s) * torch.exp(-s)
+        s = torch.cdist(X1 @ sqrt_M.T, X2 @ sqrt_M.T, compute_mode=_CDIST_MODE).mul_(math.sqrt(3.0))
+        E = torch.neg(s).exp_()
+        return s.add_(1.0).mul_(var).mul_(E)  # var * (1 + s) * exp(-s)
     raise ValueError(kernel_type)
 
 
 def _cholesky_or_project(K, jitter):
-    """np.linalg.cholesky(K + jitter I); on failure project K to SPD (eps=1e-6) and retry, as in train_rfm."""
-    n = K.shape[0]
-    L, info = torch.linalg.cholesky_ex(K + jitter * torch.eye(n, dtype=K.dtype, device=K.device))
+    """np.linalg.cholesky(K + jitter I); on failure project K to SPD (eps=1e-6) and retry, as in train_rfm.
+    The jitter is added to the diagonal of K in place (no n x n identity / copy) and removed afterwards."""
+    diag = K.diagonal()
+    diag.add_(jitter)
+    L, info = torch.linalg.cholesky_ex(K)
+    diag.sub_(jitter)
     if int(info) == 0:
         return L, K
+    del L
     K = project_to_spd_t(K, eps=1e-6)
     K = 0.5 * (K + K.T)
-    L = torch.linalg.cholesky(K + jitter * torch.eye(n, dtype=K.dtype, device=K.device))
+    K.diagonal().add_(jitter)
+    L = torch.linalg.cholesky(K)
+    K.diagonal().sub_(jitter)
     return L, K
 
 
@@ -99,33 +113,40 @@ def agop(X, alpha, M, gamma, kernel_type):
     (RFM_class.gradient_wrt_X_kern; kernel evaluated with var = 1 as there)."""
     M = 0.5 * (M + M.T)
     r = mahalanobis_dist(X, X, M)
-    r = torch.where(r < 1e-4, torch.zeros_like(r), r)
-    K = kernel_matrix(X, X, M, gamma, 1.0, kernel_type)
-    if kernel_type == "MahalanobisLaplace":
-        Kg = torch.where(r > 0, K / torch.where(r > 0, r, torch.ones_like(r)), torch.zeros_like(r))
-    elif kernel_type == "LaplaceSquared":
-        Kg = K
-    else:  # Matern, same closed form as gradient_wrt_X_kern (nu = 1.5)
-        Kg = torch.where(r < 1e-12, torch.zeros_like(r), -(gamma**2) * torch.exp(-gamma * r))
-    del K, r
+    zero = r < 1e-4  # distances set to 0 in gradient_wrt_X_kern (gradient term = 0 there)
+    if kernel_type == "Matern":  # same closed form as gradient_wrt_X_kern (nu = 1.5): -(gamma^2) exp(-gamma r)
+        Kg = r.mul_(-gamma).exp_().mul_(-(gamma**2))
+    else:
+        if torch.linalg.eigvalsh(M).min() > 1e-6:  # K_mah would not project M: same distances, reuse r
+            K = (torch.mul(r, r) if kernel_type == "LaplaceSquared" else r.clone()).mul_(-gamma)
+            K.exp_()
+        else:
+            K = kernel_matrix(X, X, M, gamma, 1.0, kernel_type)
+        if kernel_type == "MahalanobisLaplace":
+            Kg = K.div_(r.masked_fill_(zero, 1.0)).masked_fill_(zero, 0.0)
+        else:  # LaplaceSquared: gradient_wrt_X_kern uses K itself, without zeroing small distances
+            Kg = K
+        del r
+    if kernel_type == "Matern":
+        Kg.masked_fill_(zero, 0.0)
+    del zero
     XM = X @ M
-    A = alpha[None, :] * Kg
-    del Kg
+    A = Kg.mul_(alpha[None, :])  # alpha_j * Kg_ij, in place
     G = A @ XM - A.sum(dim=1, keepdim=True) * XM
-    del A
+    del A, Kg
     if kernel_type == "MahalanobisLaplace":
         G = -gamma * G
     return G.T @ G / G.shape[0]
 
 
 @torch.enable_grad()  # train_gp_ARD needs autograd (the RFM loop runs under no_grad)
-def _ard_refine(X, y, M, trace_norm, isotropic, dtype, device):
+def _ard_refine(X, y, M, trace_norm, isotropic, dtype, device, ard_iters=100, ard_lr=0.001):
     """ARD rescaling of the eigenvalues of M (RFM_class.train_gp_ARD, float32 as in the numpy version)."""
     torch.set_default_dtype(torch.float32)
     torch.manual_seed(0)
     M_np, _, _, gamma, output_scale = train_gp_ARD(
-        T=100, X_train=X.to(torch.float32), y_train=y.to(torch.float32), M_hat=M.to(torch.float32),
-        trace_norm=trace_norm, isotropic=isotropic)
+        T=ard_iters, X_train=X.to(torch.float32), y_train=y.to(torch.float32), M_hat=M.to(torch.float32),
+        trace_norm=trace_norm, isotropic=isotropic, lr=ard_lr)
     M = torch.as_tensor(np.asarray(M_np), dtype=dtype, device=device)
     if torch.linalg.eigvalsh(M).min() < 1e-6:
         M = project_to_spd_t(M, eps=1e-6)
@@ -139,7 +160,7 @@ def _ard_refine(X, y, M, trace_norm, isotropic, dtype, device):
 @torch.no_grad()
 def train_rfm_torch(X_train, y_train, T=3, gamma=1.0, lam=1e-3, ARD=False, each_iter=True,
                     kernel_type="MahalanobisLaplace", trace_norm=True, isotropic=False,
-                    dtype=torch.float64, device=None, keep_kernel=False):
+                    dtype=torch.float64, device=None, keep_kernel=False, ard_iters=100, ard_lr=0.001):
     """Returns dict with M_rfm (numpy), alpha (numpy), gamma, output_scale, list_rmse, K_rfm (torch or None)."""
     device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     X = torch.as_tensor(np.asarray(X_train), dtype=dtype, device=device)
@@ -157,7 +178,9 @@ def train_rfm_torch(X_train, y_train, T=3, gamma=1.0, lam=1e-3, ARD=False, each_
 
     # initial fit with M = I (only for the RMSE trace, as in train_rfm)
     K = kernel_matrix(X, X, M, gamma, output_scale, kernel_type)
-    L = torch.linalg.cholesky(K + (lam + 1e-4) * torch.eye(n, dtype=dtype, device=device))
+    K.diagonal().add_(lam + 1e-4)
+    L = torch.linalg.cholesky(K)  # no projection fallback here, as in train_rfm
+    K.diagonal().sub_(lam + 1e-4)
     alpha = _solve(L, y)
     list_rmse.append(torch.sqrt(torch.mean((y - K @ alpha) ** 2)).item())
     del K, L
@@ -177,14 +200,14 @@ def train_rfm_torch(X_train, y_train, T=3, gamma=1.0, lam=1e-3, ARD=False, each_
             M = (d / torch.trace(M)) * M
 
         if each_iter and ARD:
-            M, gamma, output_scale = _ard_refine(X, y, M, trace_norm, isotropic, dtype, device)
+            M, gamma, output_scale = _ard_refine(X, y, M, trace_norm, isotropic, dtype, device, ard_iters, ard_lr)
 
         K_rfm = kernel_matrix(X, X, M, gamma, output_scale, kernel_type)
         alpha, K_rfm = fit_alpha(K_rfm, 1e-4)
         del K_rfm
 
     if not each_iter and ARD:
-        M, gamma, output_scale = _ard_refine(X, y, M, trace_norm, isotropic, dtype, device)
+        M, gamma, output_scale = _ard_refine(X, y, M, trace_norm, isotropic, dtype, device, ard_iters, ard_lr)
 
     K_rfm = kernel_matrix(X, X, M, gamma, output_scale, kernel_type)
     alpha, K_rfm = fit_alpha(K_rfm, 1e-4)
@@ -203,7 +226,7 @@ class RFMTorch:
 
     def __init__(self, X_train, y_train, T=10, gamma=1.0, lam=1e-3, ARD=False, each_iter=True,
                  kernel_type="MahalanobisLaplace", isotropic=False, dtype=torch.float64, device=None,
-                 keep_kernel=False, **ignored):
+                 keep_kernel=False, ard_iters=100, ard_lr=0.001, **ignored):
         if kernel_type not in ("MahalanobisLaplace", "Matern", "LaplaceSquared"):
             raise ValueError("kernel_type must be 'MahalanobisLaplace', 'Matern', or 'LaplaceSquared'")
         unsupported = {k: v for k, v in ignored.items()
@@ -214,6 +237,7 @@ class RFMTorch:
         self.T, self.gamma, self.lam = T, gamma, lam
         self.ARD, self.each_iter, self.kernel_type, self.isotropic = bool(ARD), each_iter, kernel_type, isotropic
         self.dtype, self.device, self.keep_kernel = dtype, device, keep_kernel
+        self.ard_iters, self.ard_lr = ard_iters, ard_lr
         self.M_rfm = self.alpha = self.K_rfm = None
         self.output_scale = 1.0
         self.list_rmse = []
@@ -224,7 +248,7 @@ class RFMTorch:
         out = train_rfm_torch(self.X_train, self.y_train, T=self.T, gamma=self.gamma, lam=self.lam, ARD=self.ARD,
                               each_iter=self.each_iter, kernel_type=self.kernel_type, trace_norm=trace_norm,
                               isotropic=self.isotropic, dtype=self.dtype, device=self.device,
-                              keep_kernel=self.keep_kernel)
+                              keep_kernel=self.keep_kernel, ard_iters=self.ard_iters, ard_lr=self.ard_lr)
         for k, v in out.items():
             setattr(self, k, v)
         return self
