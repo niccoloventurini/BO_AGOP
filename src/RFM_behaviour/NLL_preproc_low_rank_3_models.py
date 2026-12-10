@@ -126,7 +126,7 @@ for dim in list_dim:
             rfm_model_each_it.fit(trace_norm=True)
             # get the gp model after the last iteration
             gp_rfm_ard_each_it, likelihood_rfm_ard_each_it = get_gpy_model(
-                Xtr=X_train, ytr=y_train.flatten(), gamma_=rfm_model_each_it.gamma, var_=float(rfm_model_each_it.output_scale),, no_noise=False, M_=rfm_model_each_it.M_rfm, trace_norm=True, kernel_type=kernel_type
+                Xtr=X_train, ytr=y_train.flatten(), gamma_=rfm_model_each_it.gamma, var_=float(rfm_model_each_it.output_scale), no_noise=False, M_=rfm_model_each_it.M_rfm, trace_norm=True, kernel_type=kernel_type
             )
 
             gp_rfm = gp_rfm.to(device); likelihood_rfm = likelihood_rfm.to(device)
@@ -307,4 +307,3 @@ for dim in list_dim:
     plt.grid(True, which="both", ls="--", linewidth=0.5)
     plt.savefig(fr'src\Fig\behave_over_iteration\\NLL_preproc_tr_norm\\{folder_save}\nll_test_d{dim}.png')
     plt.close()
-
