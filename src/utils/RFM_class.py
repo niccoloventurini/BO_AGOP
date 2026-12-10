@@ -773,7 +773,7 @@ class ExactGP(gpytorch.models.ExactGP):
         )
     
 
-def train_gp_ARD(T, X_train, y_train, X_test=None, y_test=None, M_hat=None, trace_norm=True, isotropic=False):
+def train_gp_ARD(T, X_train, y_train, X_test=None, y_test=None, M_hat=None, trace_norm=True, isotropic=False, lr=0.001):
     """
     Train GP with Mahalanobis Laplace Kernel and ARD.
     
@@ -847,20 +847,29 @@ def train_gp_ARD(T, X_train, y_train, X_test=None, y_test=None, M_hat=None, trac
         else:
             Zs = Z * torch.from_numpy(np.sqrt(evals + 1e-5)).to(device, dtype=dtype) # add small value to avoid zero
         r  = torch.cdist(Zs, Zs, p=2) # pairwise L2 distances
-        iu = torch.triu_indices(r.size(0), r.size(1), offset=1, device=r.device) # upper triangular indices without diagonal to have pairwise distances
-        r_ut = r[iu[0], iu[1]]
+        # upper triangle without diagonal (pairwise distances); a boolean mask selects the same elements in the same
+        # order as triu_indices but needs n^2 bytes instead of 8 n^2 bytes of int64 indices
+        r_ut = r[torch.ones_like(r, dtype=torch.bool).triu_(diagonal=1)]
         ls0 = torch.median(r_ut[r_ut > 0]) # median heuristic for length-scale
         # check if the value in the ls0 tensor is nan
         if torch.isnan(ls0):
             ls0 = torch.tensor(1,device=device,dtype=dtype)
+        # ls0 = torch.clamp(ls0, min=1e-3, max=1e3)
+        # kernel.raw_ls.copy_(kernel.raw_ls_constraint.inverse_transform(ls0))
         ls0 = torch.clamp(ls0, min=1e-3, max=1e3)
+        # the length-scale is constrained to [0.05, 5]: an initial value outside this interval made raw_ls NaN
+        # (inverse sigmoid of a value > 1), so that ls fell back to 1e-2 (gamma = 100). Clip it into the interval.
+        lo, hi = kernel.raw_ls_constraint.lower_bound.item(), kernel.raw_ls_constraint.upper_bound.item()
+        ls0 = torch.clamp(ls0, min=lo + 1e-4 * (hi - lo), max=hi - 1e-4 * (hi - lo))
         kernel.raw_ls.copy_(kernel.raw_ls_constraint.inverse_transform(ls0))
+        if not torch.isfinite(kernel.raw_ls).all():
+            raise FloatingPointError(f"invalid initial length-scale {ls0.item()}")
 
     model = ExactGP(Z, y_train, likelihood, base_kernel=kernel).to(device)
 
     # training (marginal log-likelihood)
     model.train(); likelihood.train()
-    optimizer = torch.optim.Adam(model.parameters(), lr=0.001) #0.01
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr) #0.01
 
     mll = gpytorch.mlls.ExactMarginalLogLikelihood(likelihood, model)
     losses = []
