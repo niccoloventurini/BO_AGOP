@@ -228,7 +228,7 @@ for d in list_dim:
                 rfm_ARD_each_it_model.fit(trace_norm=True)
 
                 gp_rfm_ARD_each_it, likelihood_rfm_ARD_each_it = get_gpy_model(
-                    Xtr=train_X, ytr=train_Y_norm.flatten(), gamma_=rfm_ARD_each_it_model.gamma, var_=1.0, no_noise=False, M_=rfm_ARD_each_it_model.M_rfm, kernel_type=kernel_type
+                    Xtr=train_X, ytr=train_Y_norm.flatten(), gamma_=rfm_ARD_each_it_model.gamma, var_=float(rfm_ARD_each_it_model.output_scale), no_noise=False, M_=rfm_ARD_each_it_model.M_rfm, kernel_type=kernel_type
                 )
 
                 covar_module = copy.deepcopy(gp_rfm_ARD_each_it.covar_module)

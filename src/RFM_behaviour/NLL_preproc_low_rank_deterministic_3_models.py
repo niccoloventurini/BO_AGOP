@@ -130,7 +130,7 @@ for dim in list_dim:
             rfm_ARD_each_it_model.fit(trace_norm=True)
 
             gp_rfm_ARD_each_it, likelihood_rfm_ARD_each_it = get_gpy_model(
-                Xtr=X_train, ytr=y_train.flatten(), gamma_=rfm_ARD_each_it_model.gamma, var_=1.0, no_noise=False, M_=rfm_ARD_each_it_model.M_rfm, trace_norm=True, kernel_type=kernel_type
+                Xtr=X_train, ytr=y_train.flatten(), gamma_=rfm_ARD_each_it_model.gamma, var_=float(rfm_ARD_each_it_model.output_scale),, no_noise=False, M_=rfm_ARD_each_it_model.M_rfm, trace_norm=True, kernel_type=kernel_type
             )
             gp_rfm_ARD_each_it = gp_rfm_ARD_each_it.to(device); likelihood_rfm_ARD_each_it = likelihood_rfm_ARD_each_it.to(device)
 
