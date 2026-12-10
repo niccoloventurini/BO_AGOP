@@ -42,6 +42,8 @@ def method_label(r):
         label += f" ({r['kernel']})"
     if r["gp_stage"] != "thesis":
         label += f" [{r['gp_stage']}]"
+    if r.get("tag"):
+        label += f" {{{r['tag']}}}"
     return label
 
 
