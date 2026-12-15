@@ -113,6 +113,7 @@ class RFM:
         eps (float): Numerical stability constant for SPD projection (default: 1e-12).
         K_true (ndarray, optional): Reference kernel for alignment computation.
         baseline (bool): If True, skip learning and use M=I (default: False).
+        ard_iters, ard_lr, ard_ls_bounds, ard_kernel: passed to train_gp_ARD (thesis: 100, 0.001, (0.05, 5), 'laplace').
         ARD (bool or tuple): If True, refine M via GP-ARD after iterations (default: False).
         X_full (ndarray, optional): Full inputs corresponding to K_true.
         alignf (bool, optional): Compute alignment-based kernel weighting (default: None).
@@ -150,7 +151,8 @@ class RFM:
     """
     
     def __init__(
-            self, X_train, y_train, T=10, norm_control=False, gamma=1.0, lam=1e-3, eps=1e-12, K_true=None, baseline=False, ARD=False, X_full=None, alignf=None, y_train_full=None, each_iter=True, M_true=None, kernel_type='MahalanobisLaplace', isotropic=False
+            self, X_train, y_train, T=10, norm_control=False, gamma=1.0, lam=1e-3, eps=1e-12, K_true=None, baseline=False, ARD=False, X_full=None, alignf=None, y_train_full=None, each_iter=True, M_true=None, kernel_type='MahalanobisLaplace', isotropic=False,
+            ard_iters=100, ard_lr=0.001, ard_ls_bounds=(0.05, 5.0), ard_kernel='laplace'
             ):
         
         self.X_train = X_train
@@ -185,6 +187,8 @@ class RFM:
         if self.kernel_type not in ['MahalanobisLaplace', 'Matern', 'LaplaceSquared']:
             raise ValueError("kernel_type must be 'MahalanobisLaplace', 'Matern', or 'LaplaceSquared'")
         self.output_scale = 1.0
+        self.ard_iters, self.ard_lr, self.ard_ls_bounds = ard_iters, ard_lr, ard_ls_bounds  # thesis defaults
+        self.ard_kernel = ard_kernel  # 'laplace' (thesis) or 'squared'
 
     def fit(self, X_val=None, y_val=None, trace_norm=True):
         """
@@ -220,7 +224,11 @@ class RFM:
             M_true=self.M_true,
             kernel_type=self.kernel_type,
             trace_norm=trace_norm,
-            isotropic=self.isotropic
+            isotropic=self.isotropic,
+            ard_iters=self.ard_iters,
+            ard_lr=self.ard_lr,
+            ard_ls_bounds=self.ard_ls_bounds,
+            ard_kernel=self.ard_kernel
         )
         return self.M_rfm, self.alpha, self.list_align, self.list_rmse, self.gamma, self.K_rfm, self.list_align_yy, self.rmse_rfm_test, self.list_angles, self.list_angles_weighted
 
@@ -281,7 +289,8 @@ def project_to_spd(M, eps=None):
 
 
 def train_rfm(T, X_train, y_train, K_true=None, gamma=1.0, eps=1e-12, lam=1e-3,
-              X_val=None, y_val=None, norm_control=False, baseline=False, ARD=False, X_full=None, alignf=False, X_train_full=None ,y_train_full=None, each_iter=True, M_true=None, kernel_type='MahalanobisLaplace', trace_norm=True, isotropic=False):
+              X_val=None, y_val=None, norm_control=False, baseline=False, ARD=False, X_full=None, alignf=False, X_train_full=None ,y_train_full=None, each_iter=True, M_true=None, kernel_type='MahalanobisLaplace', trace_norm=True, isotropic=False,
+              ard_iters=100, ard_lr=0.001, ard_ls_bounds=(0.05, 5.0), ard_kernel='laplace'):
     """Train RFM metric and GP weights.
 
     Learns SPD Mahalanobis metric M and GP weights alpha by iteratively updating M
@@ -473,7 +482,7 @@ def train_rfm(T, X_train, y_train, K_true=None, gamma=1.0, eps=1e-12, lam=1e-3,
                 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
                 torch.set_default_dtype(torch.float32)
                 torch.manual_seed(0) # set the seed for reproducibility
-                M_rfm, _, _, gamma, output_scale = train_gp_ARD(T=100, X_train=torch.tensor(X_train, dtype=torch.float32,device=device), y_train=torch.tensor(y_train, dtype=torch.float32,device=device), M_hat=torch.tensor(M_rfm, dtype=torch.float32,device=device), trace_norm=trace_norm, isotropic=isotropic)
+                M_rfm, _, _, gamma, output_scale = train_gp_ARD(T=ard_iters, X_train=torch.tensor(X_train, dtype=torch.float32,device=device), y_train=torch.tensor(y_train, dtype=torch.float32,device=device), M_hat=torch.tensor(M_rfm, dtype=torch.float32,device=device), trace_norm=trace_norm, isotropic=isotropic, lr=ard_lr, ls_bounds=tuple(ard_ls_bounds), kernel=ard_kernel)
                 # output_scale = 1 # COMMENT IF YOU WANT TO KEEP THE OUTPUT SCALE LEARNED BY ARD
                 eigs, _ = np.linalg.eigh(M_rfm)
                 if np.min(eigs) < 1e-6:
@@ -534,7 +543,7 @@ def train_rfm(T, X_train, y_train, K_true=None, gamma=1.0, eps=1e-12, lam=1e-3,
             device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
             torch.set_default_dtype(torch.float32)
             torch.manual_seed(0) # set the seed for reproducibility
-            M_rfm, _, _, gamma, output_scale = train_gp_ARD(T=100, X_train=torch.tensor(X_train, dtype=torch.float32,device=device), y_train=torch.tensor(y_train, dtype=torch.float32,device=device), M_hat=torch.tensor(M_rfm, dtype=torch.float32,device=device), trace_norm=trace_norm, isotropic=isotropic)
+            M_rfm, _, _, gamma, output_scale = train_gp_ARD(T=ard_iters, X_train=torch.tensor(X_train, dtype=torch.float32,device=device), y_train=torch.tensor(y_train, dtype=torch.float32,device=device), M_hat=torch.tensor(M_rfm, dtype=torch.float32,device=device), trace_norm=trace_norm, isotropic=isotropic, lr=ard_lr, ls_bounds=tuple(ard_ls_bounds), kernel=ard_kernel)
             # output_scale = 1 # UNCOMMENT IF YOU WANT TO KEEP THE OUTPUT SCALE LEARNED BY ARD
             eigs, _ = np.linalg.eigh(M_rfm)
             if np.min(eigs) < 1e-6:
@@ -684,9 +693,11 @@ class MahalanobisLaplaceKernel_ARD(gpytorch.kernels.Kernel):
         metric_matrix(): Returns M = diag(w^2) as diagonal matrix.
     """
     is_stationary = True
-    def __init__(self, input_dim, trace_norm=True, isotropic=False, ls_bounds=(0.05, 5.0), **kwargs):
+    def __init__(self, input_dim, trace_norm=True, isotropic=False, ls_bounds=(0.05, 5.0), squared=False, **kwargs):
         super().__init__()
         self.input_dim = input_dim
+        # squared=False (thesis): Laplace exp(-r / ls); True: squared exponential exp(-(r / ls)^2)
+        self.squared = squared
         # w > 0 so M = diag(w^2), w = 1/ell
         self.isotropic = isotropic
         if not self.isotropic:
@@ -739,6 +750,8 @@ class MahalanobisLaplaceKernel_ARD(gpytorch.kernels.Kernel):
         r = self.covar_dist(x1s, x2s, square_dist=False, **params)  # [n1, n2]
         ls = self.ls.to(x1.device)
         ls = torch.clamp(ls, min=x1.new_tensor(1e-2))
+        if self.squared:
+            return torch.exp(-(r / ls) ** 2)  # squared exponential with the same metric
         return torch.exp(- r / ls)  # Mahalanobis Laplace kernel
 
     @torch.no_grad()
@@ -774,7 +787,7 @@ class ExactGP(gpytorch.models.ExactGP):
     
 
 def train_gp_ARD(T, X_train, y_train, X_test=None, y_test=None, M_hat=None, trace_norm=True, isotropic=False, lr=0.001,
-                 ls_bounds=(0.05, 5.0)):
+                 ls_bounds=(0.05, 5.0), kernel='laplace'):
     """
     Train GP with Mahalanobis Laplace Kernel and ARD.
     
@@ -792,6 +805,8 @@ def train_gp_ARD(T, X_train, y_train, X_test=None, y_test=None, M_hat=None, trac
         M_hat (ndarray or Tensor): Initial SPD metric (d, d) for rotation.
         trace_norm (bool): Normalize w to ||w||^2 = d if True (default: True).
         isotropic (bool): Use isotropic metric if True (default: False).
+        kernel (str): kernel of the ARD fit. 'laplace' (thesis, Sec. 4.2): exp(-r / ls), gamma = 1 / ls;
+            'squared': exp(-(r / ls)^2), gamma = 1 / ls^2 (same form as the 'LaplaceSquared' kernel exp(-gamma r^2)).
     
     Returns:
         tuple: (M_star, model, likelihood, gamma_ard, out_scale).
@@ -838,7 +853,10 @@ def train_gp_ARD(T, X_train, y_train, X_test=None, y_test=None, M_hat=None, trac
     Z = X_train @ U # rotated inputs
 
     likelihood = gpytorch.likelihoods.GaussianLikelihood().to(device) # define Gaussian likelihood
-    kernel = MahalanobisLaplaceKernel_ARD(input_dim=Z.shape[1],trace_norm=trace_norm, isotropic=isotropic, ls_bounds=ls_bounds).to(device) # define kernel with learnable metric matrix M, initialize with full_metric=False so diagonal (ARD)
+    if kernel not in ('laplace', 'squared'):
+        raise ValueError(f"kernel must be 'laplace' or 'squared', got {kernel!r}")
+    kernel_name = kernel
+    kernel = MahalanobisLaplaceKernel_ARD(input_dim=Z.shape[1],trace_norm=trace_norm, isotropic=isotropic, ls_bounds=ls_bounds, squared=kernel_name == 'squared').to(device) # define kernel with learnable metric matrix M, initialize with full_metric=False so diagonal (ARD)
     with torch.no_grad():
         # initialize  w0 = sqrt(v) = 1/ell0
         if not isotropic:
@@ -909,7 +927,8 @@ def train_gp_ARD(T, X_train, y_train, X_test=None, y_test=None, M_hat=None, trac
     else:
         w_opt = np.sqrt(evals + 1e-8)  # add small value to avoid zero
 
-    gamma_ard = 1.0 / model.covar_module.base_kernel.ls.detach().cpu().numpy().item()
+    ls_opt = model.covar_module.base_kernel.ls.detach().cpu().numpy().item()
+    gamma_ard = 1.0 / ls_opt if kernel_name == 'laplace' else 1.0 / ls_opt ** 2
 
     # convert U to numpy again
     U = U.cpu().numpy()

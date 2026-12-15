@@ -72,15 +72,19 @@ def _laplace_from_dist_(r, gamma, var, squared):
     return r
 
 
-def kernel_matrix(X1, X2, M, gamma, var, kernel_type):
-    """Kernel of RFM_class (K_mah / K_matern) for given metric M. Memory: at most two n1 x n2 arrays."""
+def kernel_matrix(X1, X2, M, gamma, var, kernel_type, matern_ls="one"):
+    """Kernel of RFM_class (K_mah / K_matern) for given metric M. Memory: at most two n1 x n2 arrays.
+    Matern 3/2 on x @ sqrt(M): matern_ls='one' (thesis, K_matern): length-scale 1, (1 + sqrt3 r) exp(-sqrt3 r), gamma
+    not used; matern_ls='gamma': length-scale sqrt3 / gamma, (1 + gamma r) exp(-gamma r), the kernel whose gradient
+    agop() uses (2026-12-15: with 'one' the AGOP used the gradient of a different kernel, OpenML log bug 7)."""
     if kernel_type in ("MahalanobisLaplace", "LaplaceSquared"):
         r = mahalanobis_dist(X1, X2, _safe_metric(M))
         return _laplace_from_dist_(r, gamma, var, kernel_type == "LaplaceSquared")
     if kernel_type == "Matern":  # K_matern: GPyTorch Matern-3/2 on x @ sqrt(M), length-scale 1
         w, V = torch.linalg.eigh(0.5 * (M + M.T))
         sqrt_M = (V * w.clamp_min(1e-8).sqrt()) @ V.T
-        s = torch.cdist(X1 @ sqrt_M.T, X2 @ sqrt_M.T, compute_mode=_CDIST_MODE).mul_(math.sqrt(3.0))
+        s = torch.cdist(X1 @ sqrt_M.T, X2 @ sqrt_M.T, compute_mode=_CDIST_MODE)
+        s.mul_(float(gamma) if matern_ls == "gamma" else math.sqrt(3.0))
         E = torch.neg(s).exp_()
         return s.add_(1.0).mul_(var).mul_(E)  # var * (1 + s) * exp(-s)
     raise ValueError(kernel_type)
@@ -140,13 +144,14 @@ def agop(X, alpha, M, gamma, kernel_type):
 
 
 @torch.enable_grad()  # train_gp_ARD needs autograd (the RFM loop runs under no_grad)
-def _ard_refine(X, y, M, trace_norm, isotropic, dtype, device, ard_iters=100, ard_lr=0.001, ard_ls_bounds=(0.05, 5.0)):
+def _ard_refine(X, y, M, trace_norm, isotropic, dtype, device, ard_iters=100, ard_lr=0.001, ard_ls_bounds=(0.05, 5.0),
+                ard_kernel='laplace'):
     """ARD rescaling of the eigenvalues of M (RFM_class.train_gp_ARD, float32 as in the numpy version)."""
     torch.set_default_dtype(torch.float32)
     torch.manual_seed(0)
     M_np, _, _, gamma, output_scale = train_gp_ARD(
         T=ard_iters, X_train=X.to(torch.float32), y_train=y.to(torch.float32), M_hat=M.to(torch.float32),
-        trace_norm=trace_norm, isotropic=isotropic, lr=ard_lr, ls_bounds=tuple(ard_ls_bounds))
+        trace_norm=trace_norm, isotropic=isotropic, lr=ard_lr, ls_bounds=tuple(ard_ls_bounds), kernel=ard_kernel)
     M = torch.as_tensor(np.asarray(M_np), dtype=dtype, device=device)
     if torch.linalg.eigvalsh(M).min() < 1e-6:
         M = project_to_spd_t(M, eps=1e-6)
@@ -156,9 +161,9 @@ def _ard_refine(X, y, M, trace_norm, isotropic, dtype, device, ard_iters=100, ar
 
 def median_gamma(X, M, kernel_type, max_points=2000, seed=0):
     """Bandwidth from the median heuristic under the current metric M (on at most max_points points):
-    Laplace: gamma = 1 / median distance; LaplaceSquared: gamma = 1 / median squared distance."""
-    if kernel_type not in ("MahalanobisLaplace", "LaplaceSquared"):
-        raise NotImplementedError("rfm_gamma='median' is implemented for the Laplace kernels only")
+    Laplace and Matern (matern_ls='gamma'): gamma = 1 / median distance; LaplaceSquared: 1 / median squared distance."""
+    if kernel_type not in ("MahalanobisLaplace", "LaplaceSquared", "Matern"):
+        raise NotImplementedError(kernel_type)
     n = X.shape[0]
     if n > max_points:
         g = torch.Generator(device="cpu").manual_seed(seed)
@@ -193,7 +198,8 @@ def _spd_safeguard(M, floor, thr_abs, eps_abs):
 def train_rfm_torch(X_train, y_train, T=3, gamma=1.0, lam=1e-3, ARD=False, each_iter=True,
                     kernel_type="MahalanobisLaplace", trace_norm=True, isotropic=False,
                     dtype=torch.float64, device=None, keep_kernel=False, ard_iters=100, ard_lr=0.001,
-                    spd_floor="absolute", gamma_mode="fixed", ard_ls_bounds=(0.05, 5.0)):
+                    spd_floor="absolute", gamma_mode="fixed", ard_ls_bounds=(0.05, 5.0), ard_kernel="laplace",
+                    matern_ls="one"):
     """Returns dict with M_rfm (numpy), alpha (numpy), gamma, output_scale, list_rmse, K_rfm (torch or None),
     diagnostics (per iteration: gamma used, AGOP eigenvalues, SPD clipping).
 
@@ -203,9 +209,18 @@ def train_rfm_torch(X_train, y_train, T=3, gamma=1.0, lam=1e-3, ARD=False, each_
                                             under the current M at every iteration; with ARD each iteration only the
                                             first iteration uses the median (afterwards gamma comes from the ARD);
                                             without ARD the returned gamma is the median under the final M.
-      ard_ls_bounds                         bounds of the ARD length-scale (thesis: (0.05, 5))."""
+      ard_ls_bounds                         bounds of the ARD length-scale (thesis: (0.05, 5)).
+      ard_kernel  'laplace' | 'squared'     kernel of the ARD fit (thesis: Laplace, Sec. 4.2).
+      matern_ls   'one' | 'gamma'           Matern length-scale: 1 (thesis) or sqrt3 / gamma (see kernel_matrix)."""
     if spd_floor not in ("absolute", "relative") or gamma_mode not in ("fixed", "median"):
         raise ValueError(f"spd_floor={spd_floor!r}, gamma_mode={gamma_mode!r}")
+    if matern_ls not in ("one", "gamma"):
+        raise ValueError(f"matern_ls={matern_ls!r}")
+    if kernel_type == "Matern" and gamma_mode == "median" and matern_ls == "one":
+        raise ValueError("gamma_mode='median' with Matern needs matern_ls='gamma' (with length-scale 1 gamma is unused)")
+
+    def km(X1, X2, M, gamma, var, kt):  # same kernel (and Matern length-scale) everywhere in this fit
+        return kernel_matrix(X1, X2, M, gamma, var, kt, matern_ls)
     device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     X = torch.as_tensor(np.asarray(X_train), dtype=dtype, device=device)
     y = torch.as_tensor(np.asarray(y_train), dtype=dtype, device=device).reshape(-1)
@@ -213,7 +228,7 @@ def train_rfm_torch(X_train, y_train, T=3, gamma=1.0, lam=1e-3, ARD=False, each_
     M = torch.eye(d, dtype=dtype, device=device)
     output_scale = 1.0
     list_rmse, diagnostics = [], []
-    ard_kw = dict(ard_iters=ard_iters, ard_lr=ard_lr, ard_ls_bounds=ard_ls_bounds)
+    ard_kw = dict(ard_iters=ard_iters, ard_lr=ard_lr, ard_ls_bounds=ard_ls_bounds, ard_kernel=ard_kernel)
 
     def fit_alpha(K, jitter):
         L, K = _cholesky_or_project(K, lam + jitter)
@@ -225,7 +240,7 @@ def train_rfm_torch(X_train, y_train, T=3, gamma=1.0, lam=1e-3, ARD=False, each_
         gamma = median_gamma(X, M, kernel_type)
 
     # initial fit with M = I (only for the RMSE trace, as in train_rfm)
-    K = kernel_matrix(X, X, M, gamma, output_scale, kernel_type)
+    K = km(X, X, M, gamma, output_scale, kernel_type)
     K.diagonal().add_(lam + 1e-4)
     L = torch.linalg.cholesky(K)  # no projection fallback here, as in train_rfm
     K.diagonal().sub_(lam + 1e-4)
@@ -237,7 +252,7 @@ def train_rfm_torch(X_train, y_train, T=3, gamma=1.0, lam=1e-3, ARD=False, each_
         if gamma_mode == "median" and not (ARD and each_iter and t > 0):
             gamma = median_gamma(X, M, kernel_type)
         diag = {"iter": t, "gamma_agop": float(gamma)}
-        K_m = kernel_matrix(X, X, M, gamma, output_scale, kernel_type)
+        K_m = km(X, X, M, gamma, output_scale, kernel_type)
         L, K_m = _cholesky_or_project(K_m, lam + 1e-6)
         alpha = _solve(L, y)
         del K_m, L
@@ -253,7 +268,7 @@ def train_rfm_torch(X_train, y_train, T=3, gamma=1.0, lam=1e-3, ARD=False, each_
             M, gamma, output_scale = _ard_refine(X, y, M, trace_norm, isotropic, dtype, device, **ard_kw)
             diag.update({"gamma_ard": float(gamma), "output_scale_ard": float(output_scale)})
 
-        K_rfm = kernel_matrix(X, X, M, gamma, output_scale, kernel_type)
+        K_rfm = km(X, X, M, gamma, output_scale, kernel_type)
         alpha, K_rfm = fit_alpha(K_rfm, 1e-4)
         del K_rfm
         diagnostics.append(diag)
@@ -263,7 +278,7 @@ def train_rfm_torch(X_train, y_train, T=3, gamma=1.0, lam=1e-3, ARD=False, each_
     elif gamma_mode == "median" and not ARD:
         gamma = median_gamma(X, M, kernel_type)  # bandwidth matching the final metric
 
-    K_rfm = kernel_matrix(X, X, M, gamma, output_scale, kernel_type)
+    K_rfm = km(X, X, M, gamma, output_scale, kernel_type)
     alpha, K_rfm = fit_alpha(K_rfm, 1e-4)
 
     M, info = _spd_safeguard(M, spd_floor, 1e-6, 1e-6)
@@ -280,7 +295,7 @@ class RFMTorch:
     def __init__(self, X_train, y_train, T=10, gamma=1.0, lam=1e-3, ARD=False, each_iter=True,
                  kernel_type="MahalanobisLaplace", isotropic=False, dtype=torch.float64, device=None,
                  keep_kernel=False, ard_iters=100, ard_lr=0.001, spd_floor="absolute", gamma_mode="fixed",
-                 ard_ls_bounds=(0.05, 5.0), **ignored):
+                 ard_ls_bounds=(0.05, 5.0), ard_kernel="laplace", matern_ls="one", **ignored):
         if kernel_type not in ("MahalanobisLaplace", "Matern", "LaplaceSquared"):
             raise ValueError("kernel_type must be 'MahalanobisLaplace', 'Matern', or 'LaplaceSquared'")
         unsupported = {k: v for k, v in ignored.items()
@@ -293,6 +308,8 @@ class RFMTorch:
         self.dtype, self.device, self.keep_kernel = dtype, device, keep_kernel
         self.ard_iters, self.ard_lr = ard_iters, ard_lr
         self.spd_floor, self.gamma_mode, self.ard_ls_bounds = spd_floor, gamma_mode, ard_ls_bounds
+        self.ard_kernel = ard_kernel
+        self.matern_ls = matern_ls
         self.diagnostics = []
         self.M_rfm = self.alpha = self.K_rfm = None
         self.output_scale = 1.0
@@ -306,7 +323,8 @@ class RFMTorch:
                               isotropic=self.isotropic, dtype=self.dtype, device=self.device,
                               keep_kernel=self.keep_kernel, ard_iters=self.ard_iters, ard_lr=self.ard_lr,
                               spd_floor=self.spd_floor, gamma_mode=self.gamma_mode,
-                              ard_ls_bounds=self.ard_ls_bounds)
+                              ard_ls_bounds=self.ard_ls_bounds, ard_kernel=self.ard_kernel,
+                              matern_ls=self.matern_ls)
         for k, v in out.items():
             setattr(self, k, v)
         return self
@@ -317,5 +335,5 @@ class RFMTorch:
         Xt = torch.as_tensor(np.asarray(X_t), dtype=self.dtype, device=dev)
         X = torch.as_tensor(np.asarray(self.X_train), dtype=self.dtype, device=dev)
         M = torch.as_tensor(self.M_rfm, dtype=self.dtype, device=dev)
-        K = kernel_matrix(Xt, X, M, self.gamma, 1.0, self.kernel_type)  # var = 1 as in RFM.predict
+        K = kernel_matrix(Xt, X, M, self.gamma, 1.0, self.kernel_type, self.matern_ls)  # var = 1 as in RFM.predict
         return (K @ torch.as_tensor(self.alpha, dtype=self.dtype, device=dev)).cpu().numpy()
