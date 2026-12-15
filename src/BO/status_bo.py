@@ -3,10 +3,12 @@ Status of the BO runs of one tag: complete / partial cases per (problem, kernel,
 running processes.
 
     uv run python src/BO/status_bo.py --tag b1500
+    uv run python src/BO/status_bo.py --wait     # block until no run_bo.py is running (to chain runs)
 """
 
 import argparse
 import json
+import re
 import subprocess
 import time
 from collections import defaultdict
@@ -15,12 +17,27 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 
 
+def running_processes():
+    """Python processes running run_bo.py (not the shells of the tmux windows, whose command line also contains it)."""
+    try:
+        out = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout.splitlines()
+    except FileNotFoundError:
+        return []
+    return [l for l in out if re.match(r"^\s*\d+\s+\S*python[0-9.]*\s+\S*run_bo\.py\b", l)]
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--tag", default="b1500")
     p.add_argument("--results", default=str(HERE / "results"))
     p.add_argument("--seeds", type=int, default=5, help="expected seeds per (problem, kernel, d)")
+    p.add_argument("--wait", action="store_true", help="wait until no run_bo.py process is running, then exit")
     args = p.parse_args()
+    if args.wait:
+        while running_processes():
+            time.sleep(300)
+        print("no run_bo.py running")
+        return
 
     suffix = f"_{args.tag}_seed" if args.tag else "_seed"
     table = defaultdict(lambda: {"complete": [], "partial": [], "reruns": 0})
@@ -52,11 +69,7 @@ def main():
 
     errors = sorted((Path(args.results) / "errors").glob(f"*{args.tag}*")) if args.tag else []
     print(f"error files: {len(errors)}" + "".join(f"\n  {e.name}" for e in errors))
-    try:
-        procs = subprocess.run(["pgrep", "-af", "run_bo.py"], capture_output=True, text=True).stdout.strip().splitlines()
-        procs = [l for l in procs if "pgrep" not in l and "status_bo" not in l]
-    except FileNotFoundError:
-        procs = []
+    procs = running_processes()
     print(f"running run_bo.py processes: {len(procs)}")
     logs = sorted((HERE / "logs").glob(f"run_bo_*_{args.tag}_*.log"), key=lambda f: f.stat().st_mtime)[-6:]
     for lf in logs:
