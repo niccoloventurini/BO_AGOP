@@ -101,8 +101,8 @@ kernel flags `bool_Laplacian` / `bool_squared`) and are run **from the repositor
 |---|---|
 | Regression, data sampled from a low-rank GP (Sec. 5.3.1, 6.1) | `src/RFM_behaviour/NLL_preproc_low_rank_3_models.py` |
 | Regression, low-rank deterministic function (Sec. 5.3.2, 6.1) | `src/RFM_behaviour/NLL_preproc_low_rank_deterministic_3_models.py` |
-| BO on low-rank GP samples (Sec. 6.2) | `src/BO/opti_from_GP_sample_low_rank_3_mod.py` |
-| BO on the low-rank deterministic function (Sec. 6.2) | `src/BO/opti_low_rank_deterministic_3_mod.py` |
+| BO on low-rank GP samples (Sec. 6.2) | `src/BO/opti_from_GP_sample_low_rank_3_mod.py` (now `src/BO/run_bo.py --problems gp_sample`) |
+| BO on the low-rank deterministic function (Sec. 6.2) | `src/BO/opti_low_rank_deterministic_3_mod.py` (now `src/BO/run_bo.py --problems deterministic`) |
 | Figures and tables | `src/Visualization/*.ipynb` |
 
 Example: `uv run python src/RFM_behaviour/NLL_preproc_low_rank_deterministic_3_models.py`.
@@ -112,6 +112,39 @@ Settings used in the thesis: `d ∈ {10, 30, 50}`, rank `k = 5`, `n ∈ {20, …
 > **Known limitation (refactoring in progress):** output paths in these scripts are hard-coded Windows paths
 > (`src\Fig\...`, `src\RFM_behaviour\Data\...`) and some BO scripts point to a Google-Drive folder (Colab).
 > On Linux, adapt the paths before running. Generated data and figures (`src/Data`, `src/Fig`, ...) are not tracked.
+
+## Bayesian optimisation (`src/BO/run_bo.py`)
+
+One command-line script for both objectives (`--problems gp_sample deterministic`) replaces the two thesis BO scripts;
+options, model names and defaults follow the OpenML benchmark. With `--rfm_backend numpy --y_norm thesis --oracle exact`
+(and `--ard_no_noise` for gp_sample) it gives exactly the queries of the thesis scripts (checked by `src/BO/test_run_bo_equivalence.py`).
+One JSON per (problem, d, kernel, tag, seed) in `src/BO/results/<problem>/d<d>/<kernel>[_<tag>]_seed<s>.json`; interrupted runs resume
+where they stopped; figures with `src/BO/plot_bo.py`. BO uses n ≤ 500 points, so the CPU is enough: run with
+`CUDA_VISIBLE_DEVICES=` to keep the GPU free.
+
+```bash
+CUDA_VISIBLE_DEVICES= uv run python src/BO/run_bo.py --problems deterministic --dims 10 --seeds 0 --budget 40   # smoke test
+CUDA_VISIBLE_DEVICES= uv run python src/BO/run_bo.py --problems gp_sample deterministic --dims 10,30,50 --seeds 0-4
+CUDA_VISIBLE_DEVICES= uv run python src/BO/run_bo.py --problems gp_sample deterministic --seeds 0-4 \
+    --ard_lr 0.05 --spd_floor relative --rfm_gamma median --ard_ls_max 50 --gp_stage mle --mle_models GP-RFM --tag v2
+bash src/BO/run_bo_grid.sh [run_bo.py options]          # whole grid in tmux, one window per problem x kernel
+CUDA_VISIBLE_DEVICES= uv run python src/BO/bo_timing.py --dims 5,10,15 --budgets 1000,1500   # time estimate on this machine
+uv run python src/BO/plot_bo.py --configs b1500
+```
+
+Options that change the method (default = thesis): the RFM/ARD options of the OpenML benchmark (`--ard_lr`,
+`--ard_iters`, `--spd_floor`, `--rfm_gamma`, `--ard_ls_max`, `--gp_stage mle` with `--mle_models`), `--ard_kernel match` (ARD step with
+the squared-exponential kernel when the surrogate is `LaplaceSquared`; thesis: Laplace), `--regret_grid box`.
+Target normalisation: by default y is standardised at every iteration and BoTorch's `Standardize` is disabled
+(hyper-parameters and posterior on the same scale, as on OpenML); `--y_norm thesis` reproduces the thesis scripts. `--ard_no_noise` reproduces the thesis
+gp_sample script (noise of GP-RFM-ARD-each-it initialised at 1e-4); the default is the OpenML one.
+Numerics: in gp_sample the GP oracle updates its Cholesky factor one row per query (`utils.IncrementalGPOracle`,
+O(n²) per point, same values as `GPOracle` up to round-off; `--oracle exact` for the thesis oracle), and GPyTorch
+stays exact above 800 points (`--max_cholesky_size 10000`; its default switches to iterative approximations).
+Matern: `--matern_ls gamma` uses length-scale sqrt3/gamma in the RFM and GP-RFM models, consistent with the AGOP
+gradient (with the thesis default, length-scale 1, the AGOP used the gradient of a different kernel); it also enables `--rfm_gamma median` with Matern. Results checks: `src/BO/status_bo.py`,
+`src/BO/check_results.py`.
+Since 2026-12-14 the GP-ARD baseline with `kernel_type='LaplaceSquared'` uses the squared distance (before: Laplace).
 
 ## OpenML tabular benchmark
 
