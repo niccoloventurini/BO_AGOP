@@ -176,12 +176,12 @@ class MahalanobisLaplaceKernel(Kernel):
         elif self.full_metric:                 # learned full metric, M = L L^T
             L = self._L()
             x1t, x2t = x1 @ L, x2 @ L
-            square = False                     # same behaviour as before (see note below)
+            square = self.squared               # fixed 2026-12-14: before, False here (Laplace distance even for 'LaplaceSquared')
         else:                                  # learned diagonal metric, M = diag(w^2)
             w = self.raw_w_constraint.transform(self.raw_w)
             w = (self.input_dim / (w.pow(2).sum() + 1e-12)).sqrt() * w   # trace(M) = d
             x1t, x2t = x1 * w, x2 * w
-            square = False                     # same behaviour as before (see note below)
+            square = self.squared               # fixed 2026-12-14: before, False here (Laplace distance even for 'LaplaceSquared')
 
         dist = self.covar_dist(x1t, x2t, diag=diag, square_dist=square, **params)
         return torch.exp(-self.gamma * dist)
@@ -575,7 +575,7 @@ class ExactGPModel_RFM(gpytorch.models.ExactGP):
         return gpytorch.distributions.MultivariateNormal(mean, cov)
 
 
-def get_gpy_model(Xtr, ytr, M_, gamma_, var_=1.0, nu=1.5, no_noise=False, kernel_type='MahalanobisLaplace', trace_norm=True, it=75):    
+def get_gpy_model(Xtr, ytr, M_, gamma_, var_=1.0, nu=1.5, no_noise=False, kernel_type='MahalanobisLaplace', trace_norm=True, it=75, matern_ls='one'):    
     """
     Create and train a GP model with fixed RFM-learned metric.
 
@@ -610,6 +610,9 @@ def get_gpy_model(Xtr, ytr, M_, gamma_, var_=1.0, nu=1.5, no_noise=False, kernel
         For Mahalanobis kernels: if True, normalize trace(M_) = d.
     it : int, default=75
         Number of training iterations for noise optimization.
+    matern_ls : str, default='one'
+        Matern only: length-scale 1 (thesis, gamma_ not used) or 'gamma': sqrt(2 nu) / gamma_ (2026-12-15, the kernel
+        whose gradient the RFM uses).
 
     Returns
     -------
@@ -657,7 +660,10 @@ def get_gpy_model(Xtr, ytr, M_, gamma_, var_=1.0, nu=1.5, no_noise=False, kernel
         gamma_t = torch.clamp(gamma_t, min=1e-2, max=1e2)  # avoid extreme values
         ell = torch.sqrt(torch.tensor(2.0 * nu, dtype=dtype, device=device)) / gamma_t # lengthscale
         # kern.base_kernel.lengthscale = ell.to(device)
-        kern.base_kernel.lengthscale = torch.tensor(1.0, dtype=dtype, device=device) # set to 1.0 since we will transform inputs
+        if matern_ls == 'gamma':
+            kern.base_kernel.lengthscale = ell  # sqrt(2 nu) / gamma: (1 + gamma r) exp(-gamma r) for nu = 1.5
+        else:
+            kern.base_kernel.lengthscale = torch.tensor(1.0, dtype=dtype, device=device) # set to 1.0 since we will transform inputs
         model = ExactGPModel_RFM(Xtr, ytr, likelihood, kern, kernel_type='Matern', M_=M_) # pass M_ for input transformation
     elif kernel_type == 'MahalanobisLaplace':
         kern = MahalanobisLaplaceKernel(input_dim=Xtr.shape[1], full_metric=True, M_true=M_, trace_norm=trace_norm, squared=False)
