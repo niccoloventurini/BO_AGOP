@@ -161,7 +161,7 @@ class GPOracle:
 
         if self.isotropic:
             ls = torch.ones(self.d, dtype=self.dtype, device=self.device) * ls.mean()
-        A, _ = torch.qr(torch.randn(self.d, self.d, generator=self.g_oracle, dtype=self.dtype, device=self.device)) if rotate else torch.eye(self.d, dtype=self.dtype, device=self.device)
+        A, _ = torch.linalg.qr(torch.randn(self.d, self.d, generator=self.g_oracle, dtype=self.dtype, device=self.device)) if rotate else torch.eye(self.d, dtype=self.dtype, device=self.device)
         M = A.T @ torch.diag(1/ls**2) @ A
 
         if self.force_zeros is not None:
@@ -366,3 +366,107 @@ class GPOracle:
             best_y = torch.min(y_grid)
 
         return best_y
+
+class IncrementalGPOracle(GPOracle):
+    """
+    GPOracle with an incremental Cholesky factor of the prior kernel matrix (same model, O(n^2) per query).
+
+    GPOracle.add_point rebuilds K(X, X) and solves two n x n systems at every query (O(n^3) per point, O(N^4) for N
+    points). Here the Cholesky factor L of K(X, X) + 1e-4 I and v = L^{-1} y are kept and extended by one row per new
+    point (rows kept in a small block and merged every BLOCK points, so that the big solve is on a contiguous matrix):  l = L^{-1} k(X, x),  lambda = sqrt(k(x, x) + 1e-4 - l^T l),  L_new = [[L, 0], [l^T, lambda]],
+            v_new = [v, (y - l^T v) / lambda].
+    The posterior at x is mean = l^T v, variance = k(x, x) - l^T l (the same jitters as GPOracle: 1e-4 in the solves,
+    1e-6 + 1e-6 on the posterior variance) and the same random draws (g_oracle), so the sample path is the same in
+    distribution and, up to round-off (float64 here, float32 LU in GPOracle), the same values for the same queries.
+    Only single-point queries use the incremental path (BO adds one point at a time); batches fall back to GPOracle.
+    """
+
+    def _k(self, A, B):
+        A = A.to(dtype=self.dtype, device=self.device)
+        B = B.to(dtype=self.dtype, device=self.device)
+        if self.kernel == 'MahalanobisLaplace':
+            K = K_mah(A, B, M=self.M, gamma=self.gamma, var=self.var, numpy_out=False, squared=False)
+        elif self.kernel == 'LaplaceSquared':
+            K = K_mah(A, B, M=self.M, gamma=self.gamma, var=self.var, numpy_out=False, squared=True)
+        else:
+            # Same kernel as K_matern (Matern 3/2 on x sqrt(M), lengthscale 1, gamma not used), but in float64 and with
+            # direct distances: K_matern works in float32 with GPyTorch's ||x||^2 + ||y||^2 - 2 x.y distance, whose
+            # round-off on close points (BO queries cluster) is above the 1e-4 jitter and broke the incremental factor
+            # (y -> 1e6 / NaN, gp_sample Matern d=10, 2026-12-15).
+            if getattr(self, "_sqrtM64", None) is None:
+                M64 = self.M.to(dtype=torch.float64, device=self.device)
+                w, V = torch.linalg.eigh((M64 + M64.T) / 2)
+                self._sqrtM64 = V @ torch.diag(torch.sqrt(torch.clamp(w, min=1e-8))) @ V.T
+            A64 = A.to(torch.float64) @ self._sqrtM64.T
+            B64 = B.to(torch.float64) @ self._sqrtM64.T
+            r = torch.cdist(A64, B64, compute_mode="donot_use_mm_for_euclid_dist")
+            s3r = (3.0 ** 0.5) * r
+            K = float(self.var) * (1.0 + s3r) * torch.exp(-s3r)
+        return K.to(dtype=torch.float64, device=self.device)
+
+    BLOCK = 64  # new rows kept in a small block, merged into the contiguous factor every BLOCK points
+
+    def _refactor(self):
+        """Full factorisation of the current data (start, or after a batch query)."""
+        n = self.X_prior.shape[0]
+        K = self._k(self.X_prior, self.X_prior) + 1e-4 * torch.eye(n, dtype=torch.float64, device=self.device)
+        self._L0 = torch.linalg.cholesky(K)                       # contiguous factor of the first n0 points
+        self._R = torch.zeros(self.BLOCK, n, dtype=torch.float64, device=self.device)        # new rows, first n0 cols
+        self._Lb = torch.zeros(self.BLOCK, self.BLOCK, dtype=torch.float64, device=self.device)  # new rows, block part
+        self._m = 0
+        y = self.y_prior.to(torch.float64).reshape(-1, 1)
+        self._v = torch.linalg.solve_triangular(self._L0, y, upper=False).squeeze(1)
+        self._n = n
+
+    def _merge(self):
+        """L0 <- [[L0, 0], [R, Lb]] (one O(n^2) copy every BLOCK points)."""
+        n0, m = self._L0.shape[0], self._m
+        L = torch.zeros(n0 + m, n0 + m, dtype=torch.float64, device=self.device)
+        L[:n0, :n0] = self._L0
+        L[n0:, :n0] = self._R[:m]
+        L[n0:, n0:] = self._Lb[:m, :m]
+        self._L0 = L
+        self._R = torch.zeros(self.BLOCK, n0 + m, dtype=torch.float64, device=self.device)
+        self._Lb.zero_()
+        self._m = 0
+
+    def add_point(self, x_new):
+        x_new = x_new.to(device=self.device, dtype=self.dtype)
+        if x_new.shape[0] != 1:
+            y_new = super().add_point(x_new)
+            self._refactor()
+            return y_new
+        if getattr(self, "_n", None) != self.X_prior.shape[0]:
+            self._refactor()
+        n0, m = self._L0.shape[0], self._m
+        k_po = self._k(x_new, x_new)[0, 0]
+        k_pr = self._k(self.X_prior, x_new)                        # (n0 + m, 1)
+        z_po = torch.randn(1, 1, generator=self.g_oracle, dtype=self.dtype, device=self.device)  # same draw as GPOracle
+        l0 = torch.linalg.solve_triangular(self._L0, k_pr[:n0], upper=False).squeeze(1)       # O(n^2)
+        if m:
+            rhs = k_pr[n0:, 0] - self._R[:m] @ l0
+            lb = torch.linalg.solve_triangular(self._Lb[:m, :m], rhs.unsqueeze(1), upper=False).squeeze(1)
+        else:
+            lb = l0.new_zeros(0)
+        l = torch.cat([l0, lb])
+        ll = l @ l
+        mu = l @ self._v
+        var = k_po - ll
+        if var < -1e-4:                                           # GPOracle: project_to_spd(Cov, eps=1e-4)
+            var = torch.tensor(1e-4, dtype=torch.float64, device=self.device)
+        sd = torch.sqrt(torch.clamp(var + 2e-6, min=0.0))         # GPOracle: Cholesky of Cov + 1e-6 (+ 1e-6 jitter)
+        y_new = (mu + sd * z_po.to(torch.float64)).reshape(1, 1).to(dtype=self.dtype)
+        # extend the factor of K + 1e-4 I with the new point: new row [l0, lb, lam]
+        # lam^2 = posterior variance + 1e-4 >= 1e-4 in exact arithmetic: floor at 1e-4 against round-off
+        lam = torch.sqrt(torch.clamp(k_po + 1e-4 - ll, min=1e-4))
+        self._R[m] = l0
+        self._Lb[m, :m] = lb
+        self._Lb[m, m] = lam
+        self._v = torch.cat([self._v, ((y_new.to(torch.float64)[0, 0] - l @ self._v) / lam).reshape(1)])
+        self._m = m + 1
+        self._n = self._n + 1
+        if self._m == self.BLOCK:
+            self._merge()
+        self.X_prior = torch.cat([self.X_prior, x_new], dim=0)
+        self.y_prior = torch.cat([self.y_prior, y_new], dim=0)
+        return y_new
