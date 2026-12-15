@@ -49,6 +49,7 @@ from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
 
 from utils import RFM, get_gpy_model
+from utils.gp_fit import train_mle
 from utils.rfm_torch import RFMTorch
 
 warnings.filterwarnings("ignore", message="optimizer contains a parameter group with duplicate parameters")
@@ -139,37 +140,6 @@ def compute_metrics(y_true, mean, std):
 # ----------------------------------------------------------------------------------------------------------
 # Model
 # ----------------------------------------------------------------------------------------------------------
-def train_mle(model, likelihood, X, y, n_iter, lr, dtype, device):
-    """Optional second stage: keep M fixed, learn gamma/length-scale, output scale and noise by MLE
-    (Adam + cosine annealing, as for the GP baselines of Gedon et al.)."""
-    model.to(device=device, dtype=dtype)
-    likelihood.to(device=device, dtype=dtype)
-    if hasattr(model, "sqrt_M"):
-        model.sqrt_M = model.sqrt_M.to(device=device, dtype=dtype)
-    X = torch.as_tensor(X, dtype=dtype, device=device)
-    y = torch.as_tensor(y, dtype=dtype, device=device)
-    model.set_train_data(X, y, strict=False)
-
-    for name, p in model.named_parameters():
-        p.requires_grad = "raw_tril" not in name  # the metric M itself stays fixed
-    for p in likelihood.parameters():
-        p.requires_grad = True
-    params = {id(p): p for p in list(model.parameters()) + list(likelihood.parameters()) if p.requires_grad}
-
-    model.train(); likelihood.train()
-    opt = torch.optim.Adam(params.values(), lr=lr)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=n_iter, eta_min=1e-7)
-    mll = gpytorch.mlls.ExactMarginalLogLikelihood(likelihood, model)
-    for _ in range(n_iter):
-        opt.zero_grad()
-        loss = -mll(model(X), y)
-        loss.backward()
-        opt.step()
-        sched.step()
-    model.eval(); likelihood.eval()
-    return float(loss.item())
-
-
 @torch.no_grad()
 def predict(model, likelihood, X, dtype, device, batch=2048):
     model.to(device=device, dtype=dtype)
