@@ -27,11 +27,51 @@ def project_to_spd(M, eps=None):
     return spd_M
 
 def softplus_inv(y):
+    """Inverse of softplus, log(exp(y) - 1) = y + log(1 - exp(-y)), stable for any y > 0.
+    (2026-12-16: before, y was capped at 20, so a GP-RFM gamma > 20 was silently initialised at 20.)"""
     if y <= 0:
         y = 1e-6
-    if y > 20:
-        y = 20.0
-    return math.log(math.exp(y) - 1.0)
+    return y + math.log(-math.expm1(-y))
+
+
+def sqrtm_psd_t(M):
+    """Symmetric square root of a PSD matrix, in the dtype of M; eigenvalues clipped at 1e-8 as in
+    rfm_torch.kernel_matrix (Matern)."""
+    w, V = torch.linalg.eigh(0.5 * (M + M.T))
+    return (V * w.clamp_min(1e-8).sqrt()) @ V.T
+
+
+class MetricTransformKernel(Kernel):
+    """k(x, x') = base_kernel(sqrt(M) x, sqrt(M) x') for a fixed metric M.
+
+    The metric lives inside the kernel (buffer sqrt_M), so a copy of covar_module (e.g. passed to BoTorch's
+    SingleTaskGP) carries M. 2026-12-16: before, the transform was applied in ExactGPModel_RFM.forward, and the
+    SingleTaskGP built from deepcopy(covar_module) used the Matern kernel on the raw inputs (M lost).
+    sqrt_M is a buffer, not a parameter: it follows .to(dtype/device) and is never trained.
+    """
+
+    def __init__(self, base_kernel, M, **kwargs):
+        super().__init__(**kwargs)
+        self.base_kernel = base_kernel
+        M = torch.as_tensor(M)
+        if not M.is_floating_point():
+            M = M.to(torch.float64)
+        self.register_buffer("sqrt_M", sqrtm_psd_t(M))
+
+    @property
+    def is_stationary(self) -> bool:
+        return self.base_kernel.is_stationary
+
+    @property
+    def lengthscale(self):  # for diagnostics (e.g. benchmark.kernel_hparams)
+        return getattr(self.base_kernel, "lengthscale", None)
+
+    def metric_matrix(self):
+        return self.sqrt_M @ self.sqrt_M.T
+
+    def forward(self, x1, x2, diag=False, **params):
+        S = self.sqrt_M.to(dtype=x1.dtype, device=x1.device)
+        return self.base_kernel.forward(x1 @ S.T, x2 @ S.T, diag=diag, **params)
 
 class MahalanobisLaplaceKernel(Kernel):
     """MahalanobisLaplaceKernel(input_dim, full_metric=True, M_true=None, trace_norm=True, squared=False)
@@ -510,20 +550,28 @@ class ExactGPModel_RFM(gpytorch.models.ExactGP):
     Notes
     -----
     - Uses ZeroMean prior for the mean function.
-    - For Matern: computes sqrt(M_) and applies input transformation x_transformed = x @ sqrt(M_)^T.
+    - For Matern: the base kernel is wrapped in a MetricTransformKernel (buffer sqrt(M_), inputs x @ sqrt(M_)^T),
+      inside covar_module, unless base_kernel already contains one.
     - For MahalanobisLaplace/LaplaceSquared: M_ is set as M_true (fixed buffer) in the base kernel.
     - The metric M_ is NOT learned during training; only gamma, outputscale, and noise are learned.
-    - Stores sqrt_M and kernel_type as instance attributes for Matern kernel handling.
     """
     def __init__(self, X, y, likelihood, base_kernel, kernel_type='MahalanobisLaplace', M_=None):
         super().__init__(X, y, likelihood)
         self.mean_module = gpytorch.means.ZeroMean()
         if kernel_type == 'Matern':
-            # For Matern we expect a fully constructed ScaleKernel (passed as base_kernel)
-            # Save sqrt_M for input transformation and assign the provided kernel as covar_module
-            device = X.device if isinstance(X, torch.Tensor) else 'cuda' if torch.cuda.is_available() else 'cpu'
-            sqrt_M = sqrtm_psd(M_)
-            self.sqrt_M = sqrt_M.to(device=device, dtype=torch.float32)
+            # For Matern we expect a fully constructed ScaleKernel (passed as base_kernel). The metric is applied
+            # inside the kernel (MetricTransformKernel), so that copies of covar_module carry M (2026-12-16).
+            has_metric = any(isinstance(m, MetricTransformKernel) for m in base_kernel.modules())
+            if not has_metric:
+                if M_ is None:
+                    raise ValueError("Matern: M_ is required (or a kernel containing a MetricTransformKernel)")
+                M_ = torch.as_tensor(M_)
+                inner = base_kernel.base_kernel if isinstance(base_kernel, gpytorch.kernels.ScaleKernel) else base_kernel
+                wrapped = MetricTransformKernel(inner, M_.to(dtype=X.dtype, device=X.device))
+                if isinstance(base_kernel, gpytorch.kernels.ScaleKernel):
+                    base_kernel.base_kernel = wrapped
+                else:
+                    base_kernel = wrapped
             self.covar_module = base_kernel
             self.kernel_type = 'Matern'
         elif kernel_type == 'MahalanobisLaplace':
@@ -538,13 +586,11 @@ class ExactGPModel_RFM(gpytorch.models.ExactGP):
 
     def forward(self, x):
         """
-        Forward pass: compute GP predictions by transforming inputs via fixed metric and evaluating kernel.
-        
-        For Matern kernel: applies input transformation x_transformed = x @ sqrt(M_)^T before 
-        passing to the kernel, effectively using the fixed metric M_ as a learned length-scale matrix.
-        
-        For MahalanobisLaplace/LaplaceSquared: passes inputs directly; the fixed metric M_ is 
-        already built into the base kernel as M_true.
+        Forward pass: prior mean and covariance at x.
+
+        The fixed metric M_ is part of covar_module for every kernel type: M_true buffer of the
+        MahalanobisLaplaceKernel, sqrt_M buffer of the MetricTransformKernel for Matern (2026-12-16; before, the
+        Matern transform x @ sqrt(M_)^T was applied here, outside covar_module).
 
         Parameters
         ----------
@@ -558,18 +604,8 @@ class ExactGPModel_RFM(gpytorch.models.ExactGP):
 
         Notes
         -----
-        - Automatically handles device and dtype conversion of sqrt_M for Matern kernels.
-        - For Matern: sqrt_M is computed once during initialization via sqrtm_psd(M_).
-        - The fixed metric M_ is never updated during training.
+        - The fixed metric M_ is never updated during training (buffer, not a parameter).
         """
-        if self.kernel_type == 'Matern':
-            # check if both have the same dtype and device
-            device = x.device if isinstance(x, torch.Tensor) else 'cuda' if torch.cuda.is_available() else 'cpu'
-            if self.sqrt_M.device != device or self.sqrt_M.dtype != x.dtype:
-                self.sqrt_M = self.sqrt_M.to(device=device, dtype=x.dtype)
-
-            x = x @ self.sqrt_M.T
-            
         mean = self.mean_module(x)
         cov = self.covar_module(x)
         return gpytorch.distributions.MultivariateNormal(mean, cov)
@@ -597,7 +633,7 @@ def get_gpy_model(Xtr, ytr, M_, gamma_, var_=1.0, nu=1.5, no_noise=False, kernel
     M_ : torch.Tensor or np.ndarray
         Fixed metric matrix from RFM, shape (d, d). Must be positive definite.
     gamma_ : float
-        Kernel scale parameter from RFM. Clamped to [1e-6, 20] range.
+        Kernel scale parameter from RFM, used as is (must be positive; no clipping since 2026-12-16).
     var_ : float, default=1.0
         Initial signal variance (outputscale). Frozen during training.
     nu : float, default=1.5
@@ -628,15 +664,17 @@ def get_gpy_model(Xtr, ytr, M_, gamma_, var_=1.0, nu=1.5, no_noise=False, kernel
     - Automatically projects M_ to SPD if it has eigenvalues <= 1e-6.
     - Freezes base kernel parameters (gamma, M_) and outputscale during training.
     - Only optimizes noise parameter via Adam (lr=0.05) for 'it' iterations.
-    - For Matern: sets lengthscale to 1.0 since input transformation handles metric.
+    - For Matern: ScaleKernel(MetricTransformKernel(Matern, M_)); length-scale 1 (matern_ls='one') or
+      sqrt(2 nu) / gamma_ (matern_ls='gamma'). The metric is inside covar_module.
     - Clamps raw_outputscale and raw_noise to [-10, 10] during training for stability.
     - Moves all data to GPU if available.
     """
 
-    if gamma_ <= 1e-6:
-        gamma_ = 1.0
-    elif gamma_ >= 20:
-        gamma_ = 20
+    # 2026-12-16: no clipping of gamma (before: capped at 20, and at [1e-2, 1e2] for Matern), so that the GP-RFM
+    # uses the gamma of the RFM step; gamma is bounded where it is produced (ARD length-scale bounds, median heuristic).
+    gamma_ = float(gamma_)
+    if not (math.isfinite(gamma_) and gamma_ > 0):
+        raise ValueError(f"gamma_ must be positive and finite, got {gamma_}")
     # check if M, gamma x and y are torch tensors   
     dtype  = torch.float64
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -654,17 +692,20 @@ def get_gpy_model(Xtr, ytr, M_, gamma_, var_=1.0, nu=1.5, no_noise=False, kernel
     if kernel_type == 'Matern':
         outputscale_constraint = Interval(1e-3, 10.0)
         
-        kern = gpytorch.kernels.ScaleKernel(gpytorch.kernels.MaternKernel(nu=nu),outputscale_constraint=outputscale_constraint) # define the kernel
+        matern = gpytorch.kernels.MaternKernel(nu=nu)
         gamma_t = torch.tensor(gamma_, dtype=dtype, device=device) # compute lengthscale from gamma and nu
-        # Clamp gamma to avoid extreme lengthscales
-        gamma_t = torch.clamp(gamma_t, min=1e-2, max=1e2)  # avoid extreme values
         ell = torch.sqrt(torch.tensor(2.0 * nu, dtype=dtype, device=device)) / gamma_t # lengthscale
-        # kern.base_kernel.lengthscale = ell.to(device)
         if matern_ls == 'gamma':
-            kern.base_kernel.lengthscale = ell  # sqrt(2 nu) / gamma: (1 + gamma r) exp(-gamma r) for nu = 1.5
+            matern.lengthscale = ell  # sqrt(2 nu) / gamma: (1 + gamma r) exp(-gamma r) for nu = 1.5
+        elif matern_ls == 'one':
+            matern.lengthscale = torch.tensor(1.0, dtype=dtype, device=device) # the metric is in sqrt(M_)
         else:
-            kern.base_kernel.lengthscale = torch.tensor(1.0, dtype=dtype, device=device) # set to 1.0 since we will transform inputs
-        model = ExactGPModel_RFM(Xtr, ytr, likelihood, kern, kernel_type='Matern', M_=M_) # pass M_ for input transformation
+            raise ValueError(f"matern_ls={matern_ls!r}")
+        # metric inside the kernel: ScaleKernel(MetricTransformKernel(Matern, M_)), so that copies of covar_module
+        # (BoTorch SingleTaskGP in the BO scripts) use M_ (2026-12-16)
+        kern = gpytorch.kernels.ScaleKernel(MetricTransformKernel(matern, M_),
+                                            outputscale_constraint=outputscale_constraint)
+        model = ExactGPModel_RFM(Xtr, ytr, likelihood, kern, kernel_type='Matern')
     elif kernel_type == 'MahalanobisLaplace':
         kern = MahalanobisLaplaceKernel(input_dim=Xtr.shape[1], full_metric=True, M_true=M_, trace_norm=trace_norm, squared=False)
         kern.raw_gamma.data = torch.tensor(softplus_inv(gamma_), dtype=dtype, device=device)

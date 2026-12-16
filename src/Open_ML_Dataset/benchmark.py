@@ -144,8 +144,6 @@ def compute_metrics(y_true, mean, std):
 def predict(model, likelihood, X, dtype, device, batch=2048):
     model.to(device=device, dtype=dtype)
     likelihood.to(device=device, dtype=dtype)
-    if hasattr(model, "sqrt_M"):
-        model.sqrt_M = model.sqrt_M.to(device=device, dtype=dtype)
     model.eval(); likelihood.eval()
     means, stds = [], []
     for i in range(0, len(X), batch):

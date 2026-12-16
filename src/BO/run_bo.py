@@ -29,16 +29,21 @@ Output: one JSON per (problem, d, kernel, tag, seed) with all the models of the 
 gp_sample their queries are replayed into the oracle), plus an .npz with the queried points. Console output also in
 --log_dir. Figures: src/BO/plot_bo.py.
 
-Defaults = thesis, except where marked (OpenML). Options that change the method:
+Defaults = thesis, except where marked (OpenML, or changed on 2026-12-16). Options that change the method:
   --ard_lr, --ard_iters, --spd_floor, --rfm_gamma, --ard_ls_max, --gp_stage   as on OpenML (final OpenML configuration:
         --ard_lr 0.05 --spd_floor relative --rfm_gamma median --ard_ls_max 50, with --gp_stage mle for GP-RFM)
   --y_norm            default 'always' (y standardised at every iteration, BoTorch Standardize off); 'thesis'
                       reproduces the thesis scripts (standardised only above 100 points, then again by BoTorch)
-  --ard_kernel match  ARD step with the surrogate kernel (squared exponential for LaplaceSquared); thesis: Laplace
+  --ard_kernel        default 'match' (2026-12-16): ARD step with the surrogate kernel (Laplace / squared exponential /
+                      Matern 3/2, gamma of that kernel); 'laplace' = thesis (Laplace whatever the surrogate kernel)
   --ard_no_noise      noise of GP-RFM-ARD-each-it initialised at 1e-4 (thesis gp_sample script); default as OpenML
   --regret_grid box   gp_sample: grid for the maximum uniform in [-1, 1]^d
-  --matern_ls gamma   Matern: length-scale sqrt3/gamma in the RFM and GP-RFM models (consistent with the AGOP gradient)
+  --matern_ls         Matern: default 'gamma' (2026-12-16): length-scale sqrt3/gamma in the RFM and GP-RFM models;
+                      'one' = thesis (length-scale 1, gamma unused). The AGOP uses the gradient of that kernel in both.
   --agop_power 0.5    RFM update M <- AGOP^0.5 (eigenvalues to the power, same eigenvectors); thesis: 1
+Fixes of 2026-12-16 (config key "code_rev"): the Matern GP-RFM surrogate given to BoTorch now contains the metric M
+(before, deepcopy(covar_module) dropped it: Matern GP-RFM results before this date are invalid); AGOP gradients exact for
+LaplaceSquared (factor 2 gamma) and Matern with matern_ls='one'; no cap of gamma at 20 in the GP-RFM.
 Numerics (no change of method): --oracle incremental (default; 'exact' = thesis GPOracle), --max_cholesky_size 10000
 (GPyTorch stays exact above 800 points).
 
@@ -165,6 +170,15 @@ def subspace_alignment(M, M_true, r):
     return float(np.linalg.norm(U_true.T @ U) ** 2 / r)
 
 
+ARD_MATCH = {"MahalanobisLaplace": "laplace", "LaplaceSquared": "squared", "Matern": "matern"}
+CODE_REV = "2026-12-16"  # stored in the config: Matern surrogate with M, exact AGOP gradients, no gamma cap
+
+
+def ard_fit_kernel(args):
+    """Kernel of the ARD step (train_gp_ARD): the surrogate kernel ('match') or Laplace (thesis)."""
+    return ARD_MATCH[args.kernel] if args.ard_kernel == "match" else "laplace"
+
+
 def fit_surrogate(name, train_X, Yn, args, no_noise, device):
     """Returns covar_module, mean_module, likelihood and a dict of diagnostics (same calls as the thesis)."""
     if name == "GP-ARD":
@@ -179,7 +193,7 @@ def fit_surrogate(name, train_X, Yn, args, no_noise, device):
         Xn = train_X.to(device="cpu").numpy()
         yn = Yn.to(device="cpu").numpy().flatten()
         ard = name == "GP-RFM-ARD-each-it"
-        ard_kernel = "squared" if (args.ard_kernel == "match" and args.kernel == "LaplaceSquared") else "laplace"
+        ard_kernel = ard_fit_kernel(args)
         if args.rfm_backend == "numpy":
             rfm = RFM(X_train=Xn, y_train=yn, T=args.rfm_iters, gamma=1.0, eps=1e-3, lam=args.lam, ARD=ard,
                       each_iter=True, kernel_type=args.kernel, ard_iters=args.ard_iters, ard_lr=args.ard_lr,
@@ -337,8 +351,10 @@ def method_config(args, problem):
             "gp_ard_iters", "mle_iters", "mle_lr", "y_norm", "acq_maxiter", "raw_samples", "num_restarts", "device"]
     cfg = {"problem": problem, **{k: getattr(args, k) for k in keys}}
     cfg["max_cholesky_size"] = args.max_cholesky_size
-    if args.kernel == "Matern" and args.matern_ls != "one":  # only when used: older files stay comparable
-        cfg["matern_ls"] = args.matern_ls
+    # 2026-12-16: always explicit (defaults changed), plus the kernel actually used by the ARD step and the code revision
+    cfg["matern_ls"] = args.matern_ls
+    cfg["ard_fit_kernel"] = ard_fit_kernel(args)
+    cfg["code_rev"] = CODE_REV
     if args.agop_power != 1.0:  # only when used: older files stay comparable
         cfg["agop_power"] = args.agop_power
     if problem == "gp_sample":
@@ -404,18 +420,19 @@ def build_parser():
                    help="bandwidth during the RFM iterations: gamma = 1 (thesis) or 1 / median distance (torch only, "
                         "Laplace kernels only)")
     p.add_argument("--ard_ls_max", type=float, default=5.0, help="upper bound of the ARD length-scale (thesis: 5)")
-    p.add_argument("--ard_kernel", default="laplace", choices=["laplace", "match"],
-                   help="kernel of the ARD step of GP-RFM-ARD-each-it. laplace: thesis (Sec. 4.2), whatever the "
-                        "surrogate kernel; match: squared exponential when --kernel LaplaceSquared (gamma = 1/ls^2), "
-                        "Laplace otherwise (Matern: no matched version, gamma is not used by the Matern kernel)")
+    p.add_argument("--ard_kernel", default="match", choices=["laplace", "match"],
+                   help="kernel of the ARD step of GP-RFM-ARD-each-it. match (default, 2026-12-16): the surrogate "
+                        "kernel, Laplace (gamma = 1/ls), squared exponential for LaplaceSquared (gamma = 1/ls^2), "
+                        "Matern 3/2 for Matern (gamma = sqrt3/ls, as with --matern_ls gamma); laplace: thesis "
+                        "(Sec. 4.2), Laplace whatever the surrogate kernel")
     p.add_argument("--agop_power", type=float, default=1.0,
                    help="torch backend: exponent p of the RFM update M <- AGOP^p, in (0, 1]. 1: thesis; 0.5 or 0.25 "
                         "(xRFM) soften the concentration of M on 1-2 directions over the RFM iterations")
-    p.add_argument("--matern_ls", default="one", choices=["one", "gamma"],
-                   help="Matern only (torch backend): length-scale of the Matern 3/2 in the RFM and in the GP-RFM models. "
-                        "one (thesis): 1, gamma unused, inconsistent with the AGOP gradient (OpenML bug 7); gamma: "
-                        "sqrt3 / gamma, consistent with the gradient, gamma from --rfm_gamma / the ARD step. The GP "
-                        "oracle and the GP-ARD baseline are not affected")
+    p.add_argument("--matern_ls", default="gamma", choices=["one", "gamma"],
+                   help="Matern only: length-scale of the Matern 3/2 in the RFM and in the GP-RFM models. gamma "
+                        "(default, 2026-12-16; torch backend): sqrt3 / gamma, gamma from --rfm_gamma / the ARD step; "
+                        "one (thesis): 1, gamma unused. The AGOP uses the gradient of the kernel in both cases (since "
+                        "2026-12-16). The GP oracle and the GP-ARD baseline are not affected")
     p.add_argument("--ard_no_noise", action="store_true",
                    help="GP-RFM-ARD-each-it: get_gpy_model(no_noise=True), noise initialised at 1e-4 (thesis gp_sample "
                         "script). Default no_noise=False, as on OpenML and in the thesis deterministic script")
@@ -472,8 +489,8 @@ def main():
         p.error("--agop_power must be in (0, 1]")
     if args.agop_power != 1.0 and args.rfm_backend != "torch":
         p.error("--agop_power needs --rfm_backend torch")
-    if args.matern_ls == "gamma" and args.rfm_backend != "torch":
-        p.error("--matern_ls gamma needs --rfm_backend torch")
+    if args.kernel == "Matern" and args.matern_ls == "gamma" and args.rfm_backend != "torch":
+        p.error("--matern_ls gamma needs --rfm_backend torch (numpy: --matern_ls one)")
     if args.threads:
         torch.set_num_threads(args.threads)
     gpytorch.settings.max_cholesky_size(args.max_cholesky_size).__enter__()  # for the whole run

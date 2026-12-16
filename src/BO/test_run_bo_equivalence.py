@@ -66,7 +66,9 @@ def main():
             old = torch.load(tmp / "src" / "BO" / "Data" / folder / fname.format(d=args.d, kernel=args.kernel),
                              weights_only=False)
             print(f"[{problem}] run_bo.py ...", flush=True)
-            thesis_opts = ["--rfm_backend", "numpy", "--y_norm", "thesis", "--oracle", "exact"] + (["--ard_no_noise"] if problem == "gp_sample" else [])
+            thesis_opts = ["--rfm_backend", "numpy", "--y_norm", "thesis", "--oracle", "exact",
+                           "--ard_kernel", "laplace", "--matern_ls", "one"]  # thesis values (defaults changed 2026-12-16)
+            thesis_opts += ["--ard_no_noise"] if problem == "gp_sample" else []
             subprocess.run([sys.executable, str(HERE / "run_bo.py"), "--problems", problem, "--kernel", args.kernel,
                             "--dims", str(args.d), "--seeds", str(args.seed), "--budget", str(args.budget),
                             "--out_dir", str(tmp / "new"), "--log_dir", str(tmp / "logs"), "--print_every", "1000",

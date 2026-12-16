@@ -8,10 +8,17 @@ from .k_matern import K_matern
 from .synt_data import K_mah, mahalanobis_cdist
 from .kernel_alignment import kernel_alignment_yy_centered, kernel_alignment
 
-def gradient_wrt_X_kern(X, alpha, M_, gamma=1.0, eps=1e-12, K_train=None, norm_control=False, kernel_type='MahalanobisLaplace',ytr=None, nu=1.5):
+def gradient_wrt_X_kern(X, alpha, M_, gamma=1.0, eps=1e-12, K_train=None, norm_control=False, kernel_type='MahalanobisLaplace',ytr=None, nu=1.5, matern_ls='one'):
     """
     Compute d/dX of f(X) = sum_i alpha[i] * K_M(X[i], X[j]) for all j (Mahalanobis kernel).
-    Returns an array G of shape (n, d) with the gradient for each X[j].
+    Returns the AGOP G^T G / n of the gradients G (n, d).
+
+    Exact gradients of the kernels used in train_rfm (2026-12-16):
+      Laplace         -gamma exp(-gamma r) / r M (x - z)
+      LaplaceSquared  -2 gamma exp(-gamma r^2) M (x - z)   (before: factor 2 gamma missing; direction unchanged)
+      Matern          K_matern has length-scale 1 (matern_ls='one', gamma not used): g = sqrt(2 nu);
+                      matern_ls='gamma' (length-scale sqrt(2 nu) / gamma, torch version only): g = gamma.
+                      Before, g = gamma always: the gradient of a different kernel than K_matern (OpenML bug 7).
     """
     M_ = 0.5 * (M_ + M_.T) # ensure symmetry
 
@@ -48,20 +55,25 @@ def gradient_wrt_X_kern(X, alpha, M_, gamma=1.0, eps=1e-12, K_train=None, norm_c
         # We assume the mapping used in your K_matern:
         # ell = sqrt(2*nu) / gamma  ==> for nu=1.5: k(r)=var*(1+gamma*r)*exp(-gamma*r)
         #                           ==> for nu=2.5: k(r)=var*(1+gamma*r+(gamma*r)^2/3)*exp(-gamma*r)
-        t = gamma * r
+        if matern_ls == 'one':
+            g = np.sqrt(2.0 * nu)  # K_matern: length-scale 1, (1 + sqrt3 r) exp(-sqrt3 r) for nu = 1.5
+        elif matern_ls == 'gamma':
+            g = gamma
+        else:
+            raise ValueError(f"matern_ls={matern_ls!r}")
+        t = g * r
         exp_term = np.exp(-t)
 
         # IMPORTANT: var_ (outputscale) must match the one used in K_matern
         # If you always use var_=1.0 in K_matern, keep var_=1.0 here as well.
         var_ = 1.0  # <-- set this to the same var_ used in K_matern if different
 
-        nu = 1.5  # <-- set to 2.5 if you use Matern 5/2
         if nu == 1.5:
-            # (1/r) dk/dr = -var * gamma^2 * exp(-gamma r)
-            K_grad = -(var_ * (gamma ** 2)) * exp_term
+            # (1/r) dk/dr = -var * g^2 * exp(-g r)
+            K_grad = -(var_ * (g ** 2)) * exp_term
         elif nu == 2.5:
-            # (1/r) dk/dr = -var * (gamma^2/3) * (1 + gamma r) * exp(-gamma r)
-            K_grad = -(var_ * (gamma ** 2) / 3.0) * (1.0 + t) * exp_term
+            # (1/r) dk/dr = -var * (g^2/3) * (1 + g r) * exp(-g r)
+            K_grad = -(var_ * (g ** 2) / 3.0) * (1.0 + t) * exp_term
         else:
             raise ValueError("Only nu=1.5 or nu=2.5 supported for analytic Matern gradient.")
 
@@ -76,8 +88,10 @@ def gradient_wrt_X_kern(X, alpha, M_, gamma=1.0, eps=1e-12, K_train=None, norm_c
     aKz = coeff[:, None] * XM  # shape (n,d)
     if kernel_type == 'MahalanobisLaplace':
         G = (aKX - aKz) * (-gamma)  # shape (n,d)
-    elif kernel_type == 'Matern' or kernel_type == 'LaplaceSquared':
-        G = (aKX - aKz)  # shape (n,d)
+    elif kernel_type == 'LaplaceSquared':
+        G = (aKX - aKz) * (-2.0 * gamma)  # d/dx exp(-gamma r^2) = -2 gamma exp(-gamma r^2) M (x - z)
+    elif kernel_type == 'Matern':
+        G = (aKX - aKz)  # shape (n,d); factor -g^2 already in K_grad
 
     if norm_control:
         G = rsvd_norm_control(G, keep_p=0.5)
@@ -113,7 +127,7 @@ class RFM:
         eps (float): Numerical stability constant for SPD projection (default: 1e-12).
         K_true (ndarray, optional): Reference kernel for alignment computation.
         baseline (bool): If True, skip learning and use M=I (default: False).
-        ard_iters, ard_lr, ard_ls_bounds, ard_kernel: passed to train_gp_ARD (thesis: 100, 0.001, (0.05, 5), 'laplace').
+        ard_iters, ard_lr, ard_ls_bounds, ard_kernel: passed to train_gp_ARD (thesis: 100, 0.001, (0.05, 5), 'laplace'; also 'squared', 'matern').
         ARD (bool or tuple): If True, refine M via GP-ARD after iterations (default: False).
         X_full (ndarray, optional): Full inputs corresponding to K_true.
         alignf (bool, optional): Compute alignment-based kernel weighting (default: None).
@@ -188,7 +202,7 @@ class RFM:
             raise ValueError("kernel_type must be 'MahalanobisLaplace', 'Matern', or 'LaplaceSquared'")
         self.output_scale = 1.0
         self.ard_iters, self.ard_lr, self.ard_ls_bounds = ard_iters, ard_lr, ard_ls_bounds  # thesis defaults
-        self.ard_kernel = ard_kernel  # 'laplace' (thesis) or 'squared'
+        self.ard_kernel = ard_kernel  # 'laplace' (thesis), 'squared' or 'matern'
 
     def fit(self, X_val=None, y_val=None, trace_norm=True):
         """
@@ -681,6 +695,9 @@ class MahalanobisLaplaceKernel_ARD(gpytorch.kernels.Kernel):
         input_dim (int): Input dimensionality.
         trace_norm (bool): Normalize w to satisfy ||w||^2 = d if True (default: True).
         isotropic (bool): If True, use isotropic metric (single shared w); if False, learn per-dimension w (default: False).
+        squared (bool): kept for compatibility, same as kind='squared'.
+        kind (str): 'laplace' exp(-r / ls) (thesis), 'squared' exp(-(r / ls)^2), or 'matern' (Matern 3/2,
+            (1 + sqrt3 r / ls) exp(-sqrt3 r / ls), added 2026-12-16). Default: 'squared' if squared else 'laplace'.
     
     Attributes:
         raw_w (Parameter): Raw unconstrained ARD weights (d,), transformed as w via Positive constraint.
@@ -693,11 +710,16 @@ class MahalanobisLaplaceKernel_ARD(gpytorch.kernels.Kernel):
         metric_matrix(): Returns M = diag(w^2) as diagonal matrix.
     """
     is_stationary = True
-    def __init__(self, input_dim, trace_norm=True, isotropic=False, ls_bounds=(0.05, 5.0), squared=False, **kwargs):
+    def __init__(self, input_dim, trace_norm=True, isotropic=False, ls_bounds=(0.05, 5.0), squared=False, kind=None,
+                 **kwargs):
         super().__init__()
         self.input_dim = input_dim
-        # squared=False (thesis): Laplace exp(-r / ls); True: squared exponential exp(-(r / ls)^2)
-        self.squared = squared
+        # 'laplace' (thesis): exp(-r / ls); 'squared': exp(-(r / ls)^2); 'matern': (1 + sqrt3 r/ls) exp(-sqrt3 r/ls)
+        kind = kind or ("squared" if squared else "laplace")
+        if kind not in ("laplace", "squared", "matern"):
+            raise ValueError(f"kind must be 'laplace', 'squared' or 'matern', got {kind!r}")
+        self.kind = kind
+        self.squared = kind == "squared"
         # w > 0 so M = diag(w^2), w = 1/ell
         self.isotropic = isotropic
         if not self.isotropic:
@@ -750,8 +772,11 @@ class MahalanobisLaplaceKernel_ARD(gpytorch.kernels.Kernel):
         r = self.covar_dist(x1s, x2s, square_dist=False, **params)  # [n1, n2]
         ls = self.ls.to(x1.device)
         ls = torch.clamp(ls, min=x1.new_tensor(1e-2))
-        if self.squared:
+        if self.kind == "squared":
             return torch.exp(-(r / ls) ** 2)  # squared exponential with the same metric
+        if self.kind == "matern":
+            s = (3.0 ** 0.5) * r / ls
+            return (1.0 + s) * torch.exp(-s)  # Matern 3/2 with length-scale ls
         return torch.exp(- r / ls)  # Mahalanobis Laplace kernel
 
     @torch.no_grad()
@@ -806,7 +831,10 @@ def train_gp_ARD(T, X_train, y_train, X_test=None, y_test=None, M_hat=None, trac
         trace_norm (bool): Normalize w to ||w||^2 = d if True (default: True).
         isotropic (bool): Use isotropic metric if True (default: False).
         kernel (str): kernel of the ARD fit. 'laplace' (thesis, Sec. 4.2): exp(-r / ls), gamma = 1 / ls;
-            'squared': exp(-(r / ls)^2), gamma = 1 / ls^2 (same form as the 'LaplaceSquared' kernel exp(-gamma r^2)).
+            'squared': exp(-(r / ls)^2), gamma = 1 / ls^2 (same form as the 'LaplaceSquared' kernel exp(-gamma r^2));
+            'matern': Matern 3/2 (1 + sqrt3 r / ls) exp(-sqrt3 r / ls), gamma = sqrt3 / ls (same form as the Matern
+            kernel of rfm_torch with matern_ls='gamma', (1 + gamma r) exp(-gamma r)).
+            In all cases out_scale * k(M_star, gamma_ard) is the kernel the ARD GP fitted.
     
     Returns:
         tuple: (M_star, model, likelihood, gamma_ard, out_scale).
@@ -853,10 +881,10 @@ def train_gp_ARD(T, X_train, y_train, X_test=None, y_test=None, M_hat=None, trac
     Z = X_train @ U # rotated inputs
 
     likelihood = gpytorch.likelihoods.GaussianLikelihood().to(device) # define Gaussian likelihood
-    if kernel not in ('laplace', 'squared'):
-        raise ValueError(f"kernel must be 'laplace' or 'squared', got {kernel!r}")
+    if kernel not in ('laplace', 'squared', 'matern'):
+        raise ValueError(f"kernel must be 'laplace', 'squared' or 'matern', got {kernel!r}")
     kernel_name = kernel
-    kernel = MahalanobisLaplaceKernel_ARD(input_dim=Z.shape[1],trace_norm=trace_norm, isotropic=isotropic, ls_bounds=ls_bounds, squared=kernel_name == 'squared').to(device) # define kernel with learnable metric matrix M, initialize with full_metric=False so diagonal (ARD)
+    kernel = MahalanobisLaplaceKernel_ARD(input_dim=Z.shape[1],trace_norm=trace_norm, isotropic=isotropic, ls_bounds=ls_bounds, kind=kernel_name).to(device) # define kernel with learnable metric matrix M, initialize with full_metric=False so diagonal (ARD)
     with torch.no_grad():
         # initialize  w0 = sqrt(v) = 1/ell0
         if not isotropic:
@@ -928,7 +956,7 @@ def train_gp_ARD(T, X_train, y_train, X_test=None, y_test=None, M_hat=None, trac
         w_opt = np.sqrt(evals + 1e-8)  # add small value to avoid zero
 
     ls_opt = model.covar_module.base_kernel.ls.detach().cpu().numpy().item()
-    gamma_ard = 1.0 / ls_opt if kernel_name == 'laplace' else 1.0 / ls_opt ** 2
+    gamma_ard = {'laplace': 1.0 / ls_opt, 'squared': 1.0 / ls_opt ** 2, 'matern': 3.0 ** 0.5 / ls_opt}[kernel_name]
 
     # convert U to numpy again
     U = U.cpu().numpy()

@@ -75,8 +75,8 @@ def _laplace_from_dist_(r, gamma, var, squared):
 def kernel_matrix(X1, X2, M, gamma, var, kernel_type, matern_ls="one"):
     """Kernel of RFM_class (K_mah / K_matern) for given metric M. Memory: at most two n1 x n2 arrays.
     Matern 3/2 on x @ sqrt(M): matern_ls='one' (thesis, K_matern): length-scale 1, (1 + sqrt3 r) exp(-sqrt3 r), gamma
-    not used; matern_ls='gamma': length-scale sqrt3 / gamma, (1 + gamma r) exp(-gamma r), the kernel whose gradient
-    agop() uses (2026-12-15: with 'one' the AGOP used the gradient of a different kernel, OpenML log bug 7)."""
+    not used; matern_ls='gamma': length-scale sqrt3 / gamma, (1 + gamma r) exp(-gamma r). agop() uses the gradient of
+    the same kernel in both cases (2026-12-16; before, it always used g = gamma, wrong with 'one': OpenML log bug 7)."""
     if kernel_type in ("MahalanobisLaplace", "LaplaceSquared"):
         r = mahalanobis_dist(X1, X2, _safe_metric(M))
         return _laplace_from_dist_(r, gamma, var, kernel_type == "LaplaceSquared")
@@ -125,14 +125,29 @@ def effective_rank(M):
     return float(w.sum() ** 2 / (w ** 2).sum())
 
 
-def agop(X, alpha, M, gamma, kernel_type):
+def matern_rate(gamma, matern_ls):
+    """g of the Matern 3/2 kernel (1 + g r) exp(-g r) of kernel_matrix: sqrt3 (length-scale 1) or gamma."""
+    if matern_ls == "one":
+        return math.sqrt(3.0)
+    if matern_ls == "gamma":
+        return float(gamma)
+    raise ValueError(f"matern_ls={matern_ls!r}")
+
+
+def agop(X, alpha, M, gamma, kernel_type, matern_ls="one"):
     """Average gradient outer product of f(x) = sum_i alpha_i k_M(x, x_i) at the training points
-    (RFM_class.gradient_wrt_X_kern; kernel evaluated with var = 1 as there)."""
+    (RFM_class.gradient_wrt_X_kern; kernel evaluated with var = 1 as there). Exact gradients of the kernel of
+    kernel_matrix(..., matern_ls), constant factors included:
+      Laplace         -gamma exp(-gamma r) / r       M (x - z)
+      LaplaceSquared  -2 gamma exp(-gamma r^2)       M (x - z)   (factor 2 gamma added 2026-12-16)
+      Matern 3/2      -g^2 exp(-g r)                 M (x - z),  g = matern_rate(gamma, matern_ls)
+    For Laplace the gradient at r = 0 is undefined: pairs with r < 1e-4 are left out (as in the numpy version)."""
     M = 0.5 * (M + M.T)
     r = mahalanobis_dist(X, X, M)
     zero = r < 1e-4  # distances set to 0 in gradient_wrt_X_kern (gradient term = 0 there)
-    if kernel_type == "Matern":  # same closed form as gradient_wrt_X_kern (nu = 1.5): -(gamma^2) exp(-gamma r)
-        Kg = r.mul_(-gamma).exp_().mul_(-(gamma**2))
+    if kernel_type == "Matern":  # same closed form as gradient_wrt_X_kern (nu = 1.5): -(g^2) exp(-g r)
+        g = matern_rate(gamma, matern_ls)
+        Kg = r.mul_(-g).exp_().mul_(-(g**2))
     else:
         if torch.linalg.eigvalsh(M).min() > 1e-6:  # K_mah would not project M: same distances, reuse r
             K = (torch.mul(r, r) if kernel_type == "LaplaceSquared" else r.clone()).mul_(-gamma)
@@ -153,6 +168,8 @@ def agop(X, alpha, M, gamma, kernel_type):
     del A, Kg
     if kernel_type == "MahalanobisLaplace":
         G = -gamma * G
+    elif kernel_type == "LaplaceSquared":
+        G = (-2.0 * gamma) * G
     return G.T @ G / G.shape[0]
 
 
@@ -223,8 +240,11 @@ def train_rfm_torch(X_train, y_train, T=3, gamma=1.0, lam=1e-3, ARD=False, each_
                                             first iteration uses the median (afterwards gamma comes from the ARD);
                                             without ARD the returned gamma is the median under the final M.
       ard_ls_bounds                         bounds of the ARD length-scale (thesis: (0.05, 5)).
-      ard_kernel  'laplace' | 'squared'     kernel of the ARD fit (thesis: Laplace, Sec. 4.2).
-      matern_ls   'one' | 'gamma'           Matern length-scale: 1 (thesis) or sqrt3 / gamma (see kernel_matrix).
+      ard_kernel  'laplace' | 'squared' | 'matern'   kernel of the ARD fit (thesis: Laplace, Sec. 4.2); the
+                                            returned gamma is the one of that kernel (1/ls, 1/ls^2, sqrt3/ls).
+      matern_ls   'one' | 'gamma'           Matern length-scale: 1 (thesis) or sqrt3 / gamma (see kernel_matrix);
+                                            the AGOP uses the gradient of the same kernel. With 'one' gamma is not used
+                                            by the kernel (an ARD bandwidth is then lost).
       agop_power  float in (0, 1]           M <- AGOP^agop_power after the SPD safeguard, before the trace
                                             normalisation (thesis: 1). Same eigenvectors, eigenvalues lambda^p: p < 1
                                             counters the sharpening of the spectrum over the iterations (the AGOP of a
@@ -278,7 +298,7 @@ def train_rfm_torch(X_train, y_train, T=3, gamma=1.0, lam=1e-3, ARD=False, each_
         alpha = _solve(L, y)
         del K_m, L
 
-        M = agop(X, alpha, M, gamma, kernel_type)
+        M = agop(X, alpha, M, gamma, kernel_type, matern_ls)
         M = 0.5 * (M + M.T)
         M, info = _spd_safeguard(M, spd_floor, 1e-6, 1e-5)
         diag.update({f"agop_{k}": v for k, v in info.items()})
