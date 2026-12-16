@@ -112,6 +112,19 @@ def _solve(L, y):
     return torch.cholesky_solve(y[:, None], L)[:, 0]
 
 
+def matrix_power_psd(M, p):
+    """M^p for a symmetric PSD matrix: V diag(max(lambda, 0)^p) V^T (same eigenvectors)."""
+    w, V = torch.linalg.eigh(0.5 * (M + M.T))
+    Mp = (V * w.clamp_min(0.0).pow(p)) @ V.T
+    return 0.5 * (Mp + Mp.T)
+
+
+def effective_rank(M):
+    """Participation ratio (sum lambda)^2 / sum lambda^2 of a symmetric PSD matrix."""
+    w = np.clip(np.linalg.eigvalsh(np.asarray(M, dtype=np.float64)), 0.0, None)
+    return float(w.sum() ** 2 / (w ** 2).sum())
+
+
 def agop(X, alpha, M, gamma, kernel_type):
     """Average gradient outer product of f(x) = sum_i alpha_i k_M(x, x_i) at the training points
     (RFM_class.gradient_wrt_X_kern; kernel evaluated with var = 1 as there)."""
@@ -199,7 +212,7 @@ def train_rfm_torch(X_train, y_train, T=3, gamma=1.0, lam=1e-3, ARD=False, each_
                     kernel_type="MahalanobisLaplace", trace_norm=True, isotropic=False,
                     dtype=torch.float64, device=None, keep_kernel=False, ard_iters=100, ard_lr=0.001,
                     spd_floor="absolute", gamma_mode="fixed", ard_ls_bounds=(0.05, 5.0), ard_kernel="laplace",
-                    matern_ls="one"):
+                    matern_ls="one", agop_power=1.0):
     """Returns dict with M_rfm (numpy), alpha (numpy), gamma, output_scale, list_rmse, K_rfm (torch or None),
     diagnostics (per iteration: gamma used, AGOP eigenvalues, SPD clipping).
 
@@ -211,11 +224,19 @@ def train_rfm_torch(X_train, y_train, T=3, gamma=1.0, lam=1e-3, ARD=False, each_
                                             without ARD the returned gamma is the median under the final M.
       ard_ls_bounds                         bounds of the ARD length-scale (thesis: (0.05, 5)).
       ard_kernel  'laplace' | 'squared'     kernel of the ARD fit (thesis: Laplace, Sec. 4.2).
-      matern_ls   'one' | 'gamma'           Matern length-scale: 1 (thesis) or sqrt3 / gamma (see kernel_matrix)."""
+      matern_ls   'one' | 'gamma'           Matern length-scale: 1 (thesis) or sqrt3 / gamma (see kernel_matrix).
+      agop_power  float in (0, 1]           M <- AGOP^agop_power after the SPD safeguard, before the trace
+                                            normalisation (thesis: 1). Same eigenvectors, eigenvalues lambda^p: p < 1
+                                            counters the sharpening of the spectrum over the iterations (the AGOP of a
+                                            kernel in metric M contains M twice). 1/2 and 1/4 as in xRFM
+                                            (Beaglehole et al. 2025); with lin-RFM, p = alpha gives IRLS-q with
+                                            q = 2 - 4 alpha (Radhakrishnan, Belkin, Drusvyatskiy 2024)."""
     if spd_floor not in ("absolute", "relative") or gamma_mode not in ("fixed", "median"):
         raise ValueError(f"spd_floor={spd_floor!r}, gamma_mode={gamma_mode!r}")
     if matern_ls not in ("one", "gamma"):
         raise ValueError(f"matern_ls={matern_ls!r}")
+    if not 0.0 < float(agop_power) <= 1.0:
+        raise ValueError(f"agop_power={agop_power!r} must be in (0, 1]")
     if kernel_type == "Matern" and gamma_mode == "median" and matern_ls == "one":
         raise ValueError("gamma_mode='median' with Matern needs matern_ls='gamma' (with length-scale 1 gamma is unused)")
 
@@ -261,6 +282,8 @@ def train_rfm_torch(X_train, y_train, T=3, gamma=1.0, lam=1e-3, ARD=False, each_
         M = 0.5 * (M + M.T)
         M, info = _spd_safeguard(M, spd_floor, 1e-6, 1e-5)
         diag.update({f"agop_{k}": v for k, v in info.items()})
+        if agop_power != 1.0:
+            M = matrix_power_psd(M, agop_power)
         if trace_norm:
             M = (d / torch.trace(M)) * M
 
@@ -295,7 +318,7 @@ class RFMTorch:
     def __init__(self, X_train, y_train, T=10, gamma=1.0, lam=1e-3, ARD=False, each_iter=True,
                  kernel_type="MahalanobisLaplace", isotropic=False, dtype=torch.float64, device=None,
                  keep_kernel=False, ard_iters=100, ard_lr=0.001, spd_floor="absolute", gamma_mode="fixed",
-                 ard_ls_bounds=(0.05, 5.0), ard_kernel="laplace", matern_ls="one", **ignored):
+                 ard_ls_bounds=(0.05, 5.0), ard_kernel="laplace", matern_ls="one", agop_power=1.0, **ignored):
         if kernel_type not in ("MahalanobisLaplace", "Matern", "LaplaceSquared"):
             raise ValueError("kernel_type must be 'MahalanobisLaplace', 'Matern', or 'LaplaceSquared'")
         unsupported = {k: v for k, v in ignored.items()
@@ -310,6 +333,7 @@ class RFMTorch:
         self.spd_floor, self.gamma_mode, self.ard_ls_bounds = spd_floor, gamma_mode, ard_ls_bounds
         self.ard_kernel = ard_kernel
         self.matern_ls = matern_ls
+        self.agop_power = agop_power
         self.diagnostics = []
         self.M_rfm = self.alpha = self.K_rfm = None
         self.output_scale = 1.0
@@ -324,7 +348,7 @@ class RFMTorch:
                               keep_kernel=self.keep_kernel, ard_iters=self.ard_iters, ard_lr=self.ard_lr,
                               spd_floor=self.spd_floor, gamma_mode=self.gamma_mode,
                               ard_ls_bounds=self.ard_ls_bounds, ard_kernel=self.ard_kernel,
-                              matern_ls=self.matern_ls)
+                              matern_ls=self.matern_ls, agop_power=self.agop_power)
         for k, v in out.items():
             setattr(self, k, v)
         return self

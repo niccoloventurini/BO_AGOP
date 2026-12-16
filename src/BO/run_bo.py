@@ -38,6 +38,7 @@ Defaults = thesis, except where marked (OpenML). Options that change the method:
   --ard_no_noise      noise of GP-RFM-ARD-each-it initialised at 1e-4 (thesis gp_sample script); default as OpenML
   --regret_grid box   gp_sample: grid for the maximum uniform in [-1, 1]^d
   --matern_ls gamma   Matern: length-scale sqrt3/gamma in the RFM and GP-RFM models (consistent with the AGOP gradient)
+  --agop_power 0.5    RFM update M <- AGOP^0.5 (eigenvalues to the power, same eigenvectors); thesis: 1
 Numerics (no change of method): --oracle incremental (default; 'exact' = thesis GPOracle), --max_cholesky_size 10000
 (GPyTorch stays exact above 800 points).
 
@@ -189,7 +190,7 @@ def fit_surrogate(name, train_X, Yn, args, no_noise, device):
                            dtype=torch.float64 if args.rfm_dtype == "float64" else torch.float32,
                            ard_iters=args.ard_iters, ard_lr=args.ard_lr, spd_floor=args.spd_floor,
                            gamma_mode=args.rfm_gamma, ard_ls_bounds=(0.05, args.ard_ls_max), ard_kernel=ard_kernel,
-                           matern_ls=args.matern_ls)
+                           matern_ls=args.matern_ls, agop_power=args.agop_power)
         rfm.fit(trace_norm=True)
         M = rfm.M_rfm
         var = float(rfm.output_scale) if ard else 1.0
@@ -338,6 +339,8 @@ def method_config(args, problem):
     cfg["max_cholesky_size"] = args.max_cholesky_size
     if args.kernel == "Matern" and args.matern_ls != "one":  # only when used: older files stay comparable
         cfg["matern_ls"] = args.matern_ls
+    if args.agop_power != 1.0:  # only when used: older files stay comparable
+        cfg["agop_power"] = args.agop_power
     if problem == "gp_sample":
         cfg["regret_grid"] = args.regret_grid
         cfg["oracle"] = args.oracle
@@ -405,6 +408,9 @@ def build_parser():
                    help="kernel of the ARD step of GP-RFM-ARD-each-it. laplace: thesis (Sec. 4.2), whatever the "
                         "surrogate kernel; match: squared exponential when --kernel LaplaceSquared (gamma = 1/ls^2), "
                         "Laplace otherwise (Matern: no matched version, gamma is not used by the Matern kernel)")
+    p.add_argument("--agop_power", type=float, default=1.0,
+                   help="torch backend: exponent p of the RFM update M <- AGOP^p, in (0, 1]. 1: thesis; 0.5 or 0.25 "
+                        "(xRFM) soften the concentration of M on 1-2 directions over the RFM iterations")
     p.add_argument("--matern_ls", default="one", choices=["one", "gamma"],
                    help="Matern only (torch backend): length-scale of the Matern 3/2 in the RFM and in the GP-RFM models. "
                         "one (thesis): 1, gamma unused, inconsistent with the AGOP gradient (OpenML bug 7); gamma: "
@@ -462,6 +468,10 @@ def main():
         p.error("--spd_floor/--rfm_gamma need --rfm_backend torch")
     if args.kernel == "Matern" and args.rfm_gamma == "median" and args.matern_ls != "gamma":
         p.error("--rfm_gamma median with Matern needs --matern_ls gamma (with length-scale 1 gamma is not used)")
+    if not 0.0 < args.agop_power <= 1.0:
+        p.error("--agop_power must be in (0, 1]")
+    if args.agop_power != 1.0 and args.rfm_backend != "torch":
+        p.error("--agop_power needs --rfm_backend torch")
     if args.matern_ls == "gamma" and args.rfm_backend != "torch":
         p.error("--matern_ls gamma needs --rfm_backend torch")
     if args.threads:
