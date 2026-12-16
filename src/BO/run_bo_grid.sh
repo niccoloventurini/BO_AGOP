@@ -10,7 +10,7 @@
 #   THREADS=4 KERNELS="MahalanobisLaplace" PROBLEMS=deterministic bash src/BO/run_bo_grid.sh
 #   DEVICE=cuda bash src/BO/run_bo_grid.sh --budget 1500 --tag b1500                    # on the GPU
 #
-# With Matern, --rfm_gamma median is replaced by fixed unless --matern_ls gamma is given.
+# With Matern and --matern_ls one (thesis; default is gamma since 2026-12-16), --rfm_gamma median is replaced by fixed.
 # Interrupted runs: launch the same command again (finished cases are skipped, unfinished ones resumed).
 # Follow: tmux attach -t <session printed at start>   (Ctrl-b n / p: next / previous window, Ctrl-b d: detach)
 set -euo pipefail
@@ -29,8 +29,9 @@ tmux new-session -d -s "$SESSION" -n info "echo session $SESSION: DEVICE=$DEVICE
 for problem in $PROBLEMS; do
   for kernel in $KERNELS; do
     opts="$EXTRA"
-    # Matern: the median bandwidth needs --matern_ls gamma; without it, fall back to a fixed gamma
-    if [[ "$kernel" == "Matern" && "$opts" != *"--matern_ls gamma"* ]]; then opts="${opts//--rfm_gamma median/--rfm_gamma fixed}"; fi
+    # Matern: the median bandwidth needs --matern_ls gamma (default of run_bo.py since 2026-12-16); with
+    # --matern_ls one (thesis) fall back to a fixed gamma
+    if [[ "$kernel" == "Matern" && "$opts" == *"--matern_ls one"* ]]; then opts="${opts//--rfm_gamma median/--rfm_gamma fixed}"; fi
     if [[ "$DEVICE" == "cpu" ]]; then envs="CUDA_VISIBLE_DEVICES="; else envs="PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"; fi
     cmd="cd $ROOT && $envs uv run python src/BO/run_bo.py --problems $problem --kernel $kernel \
 --dims $DIMS --seeds $SEEDS --threads $THREADS --device $DEVICE $opts; echo DONE; bash"
