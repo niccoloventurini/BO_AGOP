@@ -246,6 +246,10 @@ def fit_model(name, X, y, args):
         model, lik = get_gpy_model(Xtr=X, ytr=y, gamma_=rfm.gamma, var_=var, no_noise=False, M_=M,
                                    trace_norm=True, kernel_type=args.kernel, it=args.gp_iters, matern_ls=args.matern_ls)
         info = {"gamma_rfm": float(rfm.gamma), "output_scale_rfm": float(rfm.output_scale)}
+        steps = [dg for dg in getattr(rfm, "diagnostics", []) if isinstance(dg, dict) and "ard_steps" in dg]
+        if steps:  # torch backend: Adam steps of every ARD fit and whether it stopped at the limit --ard_iters
+            info["ard_steps"] = [dg["ard_steps"] for dg in steps]
+            info["ard_hit_limit"] = int(sum(not dg["ard_early_stop"] for dg in steps))
         if args.gp_stage == "mle" and name in args.mle_models:
             dev = next(model.parameters()).device
             info["mle_loss"] = train_mle(model, lik, X, y, args.mle_iters, args.mle_lr, torch.float64, dev)

@@ -179,14 +179,15 @@ def _ard_refine(X, y, M, trace_norm, isotropic, dtype, device, ard_iters=100, ar
     """ARD rescaling of the eigenvalues of M (RFM_class.train_gp_ARD, float32 as in the numpy version)."""
     torch.set_default_dtype(torch.float32)
     torch.manual_seed(0)
-    M_np, _, _, gamma, output_scale = train_gp_ARD(
+    M_np, ard_model, _, gamma, output_scale = train_gp_ARD(
         T=ard_iters, X_train=X.to(torch.float32), y_train=y.to(torch.float32), M_hat=M.to(torch.float32),
         trace_norm=trace_norm, isotropic=isotropic, lr=ard_lr, ls_bounds=tuple(ard_ls_bounds), kernel=ard_kernel)
     M = torch.as_tensor(np.asarray(M_np), dtype=dtype, device=device)
     if torch.linalg.eigvalsh(M).min() < 1e-6:
         M = project_to_spd_t(M, eps=1e-6)
         M = 0.5 * (M + M.T)
-    return M, float(gamma), float(output_scale)
+    ard_info = {"ard_steps": int(ard_model.ard_steps), "ard_early_stop": bool(ard_model.ard_early_stop)}
+    return M, float(gamma), float(output_scale), ard_info
 
 
 def median_gamma(X, M, kernel_type, max_points=2000, seed=0):
@@ -308,8 +309,8 @@ def train_rfm_torch(X_train, y_train, T=3, gamma=1.0, lam=1e-3, ARD=False, each_
             M = (d / torch.trace(M)) * M
 
         if each_iter and ARD:
-            M, gamma, output_scale = _ard_refine(X, y, M, trace_norm, isotropic, dtype, device, **ard_kw)
-            diag.update({"gamma_ard": float(gamma), "output_scale_ard": float(output_scale)})
+            M, gamma, output_scale, ard_info = _ard_refine(X, y, M, trace_norm, isotropic, dtype, device, **ard_kw)
+            diag.update({"gamma_ard": float(gamma), "output_scale_ard": float(output_scale), **ard_info})
 
         K_rfm = km(X, X, M, gamma, output_scale, kernel_type)
         alpha, K_rfm = fit_alpha(K_rfm, 1e-4)
@@ -317,7 +318,8 @@ def train_rfm_torch(X_train, y_train, T=3, gamma=1.0, lam=1e-3, ARD=False, each_
         diagnostics.append(diag)
 
     if not each_iter and ARD:
-        M, gamma, output_scale = _ard_refine(X, y, M, trace_norm, isotropic, dtype, device, **ard_kw)
+        M, gamma, output_scale, ard_info = _ard_refine(X, y, M, trace_norm, isotropic, dtype, device, **ard_kw)
+        diagnostics.append({"iter": "ard_final", **ard_info})
     elif gamma_mode == "median" and not ARD:
         gamma = median_gamma(X, M, kernel_type)  # bandwidth matching the final metric
 

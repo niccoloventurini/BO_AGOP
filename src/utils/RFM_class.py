@@ -923,6 +923,7 @@ def train_gp_ARD(T, X_train, y_train, X_test=None, y_test=None, M_hat=None, trac
 
     model = model.to(device, dtype=dtype); likelihood = likelihood.to(device, dtype=dtype)
 
+    early_stop = False  # diagnostics: did the ARD fit stop early or at the iteration limit T?
     # for _ in trange(T, desc="Training GP"):  # not needed to do many iterations since warm-start
     for _ in range(T):
         model.train(); likelihood.train()
@@ -943,11 +944,13 @@ def train_gp_ARD(T, X_train, y_train, X_test=None, y_test=None, M_hat=None, trac
             wait += 1
             if wait >= patience:
                 # print(f"Early stopping at iteration {_+1}")
+                early_stop = True
                 if 'best_state' in locals():
                     model.load_state_dict(best_state, strict=True)
                 break
 
 
+    model.ard_steps, model.ard_early_stop = len(losses), early_stop  # diagnostics only
     model.eval(); likelihood.eval()
     if not isotropic:
         with torch.no_grad(), gpytorch.settings.fast_pred_var():
