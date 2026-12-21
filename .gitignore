@@ -14,4 +14,7 @@ src/Open_ML_Dataset/logs/
 src/Open_ML_Dataset/results*/
 src/BO/logs/
 src/BO/results*/
-src/BO/figures/
+src/BO/figures*/
+src/RFM_behaviour/results*/
+src/RFM_behaviour/logs/
+src/RFM_behaviour/figures/

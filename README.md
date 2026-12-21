@@ -99,8 +99,8 @@ kernel flags `bool_Laplacian` / `bool_squared`) and are run **from the repositor
 
 | Experiment (thesis) | Script |
 |---|---|
-| Regression, data sampled from a low-rank GP (Sec. 5.3.1, 6.1) | `src/RFM_behaviour/NLL_preproc_low_rank_3_models.py` |
-| Regression, low-rank deterministic function (Sec. 5.3.2, 6.1) | `src/RFM_behaviour/NLL_preproc_low_rank_deterministic_3_models.py` |
+| Regression, data sampled from a low-rank GP (Sec. 5.3.1, 6.1) | `src/RFM_behaviour/NLL_preproc_low_rank_3_models.py` (now `src/RFM_behaviour/run_regression.py --problems gp_sample`) |
+| Regression, low-rank deterministic function (Sec. 5.3.2, 6.1) | `src/RFM_behaviour/NLL_preproc_low_rank_deterministic_3_models.py` (now `src/RFM_behaviour/run_regression.py --problems deterministic`) |
 | BO on low-rank GP samples (Sec. 6.2) | `src/BO/opti_from_GP_sample_low_rank_3_mod.py` (now `src/BO/run_bo.py --problems gp_sample`) |
 | BO on the low-rank deterministic function (Sec. 6.2) | `src/BO/opti_low_rank_deterministic_3_mod.py` (now `src/BO/run_bo.py --problems deterministic`) |
 | Figures and tables | `src/Visualization/*.ipynb` |
@@ -145,6 +145,30 @@ Matern: `--matern_ls gamma` uses length-scale sqrt3/gamma in the RFM and GP-RFM 
 gradient (with the thesis default, length-scale 1, the AGOP used the gradient of a different kernel); it also enables `--rfm_gamma median` with Matern. Results checks: `src/BO/status_bo.py`,
 `src/BO/check_results.py`.
 Since 2026-12-14 the GP-ARD baseline with `kernel_type='LaplaceSquared'` uses the squared distance (before: Laplace).
+
+## Regression (`src/RFM_behaviour/run_regression.py`)
+
+One command-line script for both data-generating processes (`--problems gp_sample deterministic`) replaces the two
+thesis regression scripts; options, model names and defaults follow `run_bo.py`. With
+`--data thesis --x_norm standardize --eval thesis --rfm_backend numpy --ard_kernel laplace --matern_ls one --max_cholesky_size 800`
+it gives exactly the numbers of the thesis scripts run with the current `src/utils` (checked by
+`src/RFM_behaviour/test_run_regression_equivalence.py`). One JSON per (problem, d, kernel, tag, seed) with all the training
+sizes in `src/RFM_behaviour/results/<problem>/d<d>/<kernel>[_<tag>]_seed<s>.json`; interrupted runs resume at the first
+missing n, and n can be added later. Test RMSE and NLL (also on the training points), 95 % coverage and interval length,
+and diagnostics (gamma, output scale, noise, effective rank of M, alignment with the true subspace, times).
+
+```bash
+uv run python src/RFM_behaviour/run_regression.py --problems deterministic --dims 10 --seeds 0 --n_list 50,200   # smoke test
+bash src/RFM_behaviour/run_regression_grid.sh --data nested --x_norm none --tag r1 [model options]                # grid in tmux
+uv run python src/RFM_behaviour/status_regression.py --tag r1
+uv run python src/RFM_behaviour/plot_regression.py --configs r1                     # winning maps, curves, CSV, LaTeX
+```
+
+Options that change the method (default = thesis): `--data nested` (one function and one test set per (d, seed), nested
+training sets; gp_sample with the metric of the BO oracle; thesis: data drawn again for every n, so that in gp_sample the
+function and the test set change with n), `--x_norm none` (raw inputs in [-1, 1]^d as in the BO; thesis: standardised),
+and the RFM / ARD / MLE options of `run_bo.py`. Numerical defaults (no change of method): `--eval float64` (thesis: float32
+predictions, and test points with a NaN std of GP-RFM-ARD-each-it removed for all models), `--max_cholesky_size 10000`.
 
 ## OpenML tabular benchmark
 
