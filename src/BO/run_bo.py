@@ -184,7 +184,7 @@ def fit_surrogate(name, train_X, Yn, args, no_noise, device):
     if name == "GP-ARD":
         model, lik, _, _, M, gamma, *_ = train_gp(
             T=args.gp_ard_iters, X_train=train_X.to(dtype=DTYPE), y_train=Yn.to(dtype=DTYPE), X_test=None,
-            y_test=None, full_metric=False, kernel_type=args.kernel, anisotropic=True)
+            y_test=None, full_metric=False, kernel_type=args.kernel, anisotropic=True, lr=args.gp_ard_lr)
         info = {"gamma": None if gamma is None else float(gamma)}
         if M is None or np.ndim(M) < 2:  # Matern: metric = diag(1 / lengthscale^2)
             ls = model.covar_module.base_kernel.lengthscale.detach().cpu().numpy().ravel()
@@ -357,6 +357,8 @@ def method_config(args, problem):
     cfg["code_rev"] = CODE_REV
     if args.agop_power != 1.0:  # only when used: older files stay comparable
         cfg["agop_power"] = args.agop_power
+    if args.gp_ard_lr != 0.01:  # only when used: older files stay comparable
+        cfg["gp_ard_lr"] = args.gp_ard_lr
     if problem == "gp_sample":
         cfg["regret_grid"] = args.regret_grid
         cfg["oracle"] = args.oracle
@@ -439,6 +441,7 @@ def build_parser():
     # GP stage
     p.add_argument("--gp_iters", type=int, default=75, help="noise-fitting iterations in get_gpy_model")
     p.add_argument("--gp_ard_iters", type=int, default=250, help="Adam steps of the GP-ARD baseline")
+    p.add_argument("--gp_ard_lr", type=float, default=0.01, help="Adam learning rate of the GP-ARD baseline (thesis 0.01)")
     p.add_argument("--mle_iters", type=int, default=250)
     p.add_argument("--mle_lr", type=float, default=0.01)
     # targets, acquisition, regret

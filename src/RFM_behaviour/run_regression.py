@@ -222,7 +222,7 @@ def fit_model(name, X, y, args):
     if name == "GP-ARD":
         model, lik, _, _, M, gamma, *_ = train_gp(
             T=args.gp_ard_iters, X_train=torch.tensor(X, dtype=DTYPE), y_train=torch.tensor(y, dtype=DTYPE),
-            X_test=None, y_test=None, full_metric=False, trace_norm=True, kernel_type=args.kernel)
+            X_test=None, y_test=None, full_metric=False, trace_norm=True, kernel_type=args.kernel, lr=args.gp_ard_lr)
         info = {"gamma": None if gamma is None else float(gamma)}
         if M is None or np.ndim(M) < 2:  # Matern: metric = diag(1 / lengthscale^2)
             ls = model.covar_module.base_kernel.lengthscale.detach().cpu().numpy().ravel()
@@ -468,6 +468,8 @@ def method_config(args, problem):
     cfg["code_rev"] = CODE_REV
     if args.agop_power != 1.0:
         cfg["agop_power"] = args.agop_power
+    if args.gp_ard_lr != 0.01:  # only when used: files written before this option stay comparable
+        cfg["gp_ard_lr"] = args.gp_ard_lr
     return cfg
 
 
@@ -500,6 +502,7 @@ def build_parser():
     p.add_argument("--mle_lr", type=float, default=0.01)
     p.add_argument("--gp_iters", type=int, default=75, help="noise-fitting iterations in get_gpy_model")
     p.add_argument("--gp_ard_iters", type=int, default=250, help="Adam steps of the GP-ARD baseline")
+    p.add_argument("--gp_ard_lr", type=float, default=0.01, help="Adam learning rate of the GP-ARD baseline (thesis 0.01)")
     # RFM / ARD step (same options and defaults as run_bo.py)
     p.add_argument("--rfm_iters", type=int, default=3)
     p.add_argument("--lam", type=float, default=1e-3, help="ridge of the RFM kernel solves")

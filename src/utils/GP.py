@@ -278,7 +278,7 @@ class ExactGPModel(gpytorch.models.ExactGP):
         cov = self.covar_module(x)
         return gpytorch.distributions.MultivariateNormal(mean, cov)
 
-def train_gp(T, X_train, y_train, X_test=None, y_test=None, full_metric=False, M_true=None, kernel_type='MahalanobisLaplace', trace_norm=True, align_yy_bool=False, rmse_train_bool=False, anisotropic=True):
+def train_gp(T, X_train, y_train, X_test=None, y_test=None, full_metric=False, M_true=None, kernel_type='MahalanobisLaplace', trace_norm=True, align_yy_bool=False, rmse_train_bool=False, anisotropic=True, lr=0.01):
     """
     Train a Gaussian Process (Exact GP) with flexible kernel choices and return the trained model plus diagnostics.
 
@@ -344,7 +344,7 @@ def train_gp(T, X_train, y_train, X_test=None, y_test=None, full_metric=False, M
 
     Notes
     -----
-    - Uses Adam optimizer (lr=0.01) with early stopping (patience=30).
+    - Uses Adam optimizer (lr=0.01 by default, argument lr) with early stopping (patience=30).
     - Sets torch default dtype to float32.
     - Automatically moves data to GPU if available.
     - Restores best model state based on minimum loss before early stopping.
@@ -376,7 +376,7 @@ def train_gp(T, X_train, y_train, X_test=None, y_test=None, full_metric=False, M
         raise ValueError("kernel_type must be 'MahalanobisLaplace', 'LaplaceSquared', or 'Matern'")
 
     model.train(); likelihood.train()
-    optimizer = torch.optim.Adam(model.parameters(), lr=0.01) # basic Adam optimizer
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr) # basic Adam optimizer (thesis: lr = 0.01)
     mll = gpytorch.mlls.ExactMarginalLogLikelihood(likelihood, model) # marginal log likelihood
 
     list_loss = []
