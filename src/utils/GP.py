@@ -690,7 +690,12 @@ def get_gpy_model(Xtr, ytr, M_, gamma_, var_=1.0, nu=1.5, no_noise=False, kernel
 
     likelihood = gpytorch.likelihoods.GaussianLikelihood(noise_constraint=gpytorch.constraints.GreaterThan(1e-4)).to(device=device, dtype=dtype)
     if kernel_type == 'Matern':
-        outputscale_constraint = Interval(1e-3, 10.0)
+        # thesis interval [1e-3, 10]; widened only when var_ (e.g. the output scale of the ARD step, which is not bounded
+        # by 10) lies outside it: setting it would otherwise raise. Every var_ that worked before gets the same interval.
+        os_lo, os_hi = 1e-3, 10.0
+        if not (os_lo < float(var_) < os_hi):
+            os_lo, os_hi = min(os_lo, float(var_) / 10.0), max(os_hi, 10.0 * float(var_))
+        outputscale_constraint = Interval(os_lo, os_hi)
         
         matern = gpytorch.kernels.MaternKernel(nu=nu)
         gamma_t = torch.tensor(gamma_, dtype=dtype, device=device) # compute lengthscale from gamma and nu
